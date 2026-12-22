@@ -379,6 +379,60 @@ pub fn moved_to(before: &Tree, after: &Tree) -> Option<String> {
     (!said.is_empty()).then(|| said.join(", "))
 }
 
+/// The node that's reported as focused, and those around it up to the root.
+fn focus_path(tree: &Tree) -> Vec<&Node> {
+    let shown = tree.shown();
+    let mut id = tree.shown_focus(&shown);
+    if id == tree.focus
+        && let Some(node) = tree.nodes.get(&id).filter(|n| !is_editable(n))
+    {
+        id = node.active.filter(|a| shown.contains(a)).unwrap_or(id);
+    }
+    let mut path: Vec<&Node> = tree.nodes.get(&id).map(|n| &**n).into_iter().collect();
+    while id != tree.root {
+        let Some(parent) = tree.nodes.values().find(|n| n.children.contains(&id)) else { break };
+        path.push(parent);
+        id = parent.id;
+    }
+    path
+}
+
+fn is_dialog(node: &Node) -> bool {
+    matches!(node.role.as_str(), "dialog" | "alertdialog")
+}
+
+/// The dialog that the focus moved into, if it did (§11.2). Nothing says so by
+/// itself, only that the focus is on one of its buttons. If the dialog has the
+/// focus itself, that says it.
+pub fn entered_dialog(before: Option<&Tree>, after: &Tree) -> Option<u32> {
+    let path = focus_path(after);
+    let dialog = path.iter().position(|n| is_dialog(n)).filter(|i| *i > 0).map(|i| path[i])?;
+    let was_in = before.is_some_and(|t| focus_path(t).iter().any(|n| n.id == dialog.id && n.role == dialog.role));
+    (!was_in).then_some(dialog.id)
+}
+
+/// What to say about a dialog the focus moved into, if it's still in there.
+/// Browsers have VoiceOver say the same, in the same order.
+pub fn introduce_dialog(tree: &Tree, id: u32) -> Option<String> {
+    let dialog = focus_path(tree).into_iter().find(|n| is_dialog(n)).filter(|n| n.id == id)?;
+    let texts = |ids: &[u32]| ids.iter().map(|i| text(tree, *i)).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(", ");
+    let mut said = vec![dialog.label.clone().unwrap_or_else(|| texts(&dialog.labelled_by))];
+    if dialog.role == "alertdialog" {
+        said.push(dialog.description.clone().unwrap_or_else(|| texts(&dialog.described_by)));
+    }
+    said.push("dialog".into());
+    said.retain(|s| !s.is_empty());
+    Some(said.join(", "))
+}
+
+/// The text of a node and what's in it.
+fn text(tree: &Tree, id: u32) -> String {
+    let Some(node) = tree.nodes.get(&id).filter(|n| !n.hidden) else { return String::new() };
+    let value = node.value.iter().filter(|_| !node.protected);
+    let own = node.label.iter().chain(value).cloned();
+    own.chain(node.children.iter().map(|c| text(tree, *c))).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(", ")
+}
+
 /// Whether the user can type in the node.
 fn is_editable(node: &Node) -> bool {
     match node.role.as_str() {
@@ -621,6 +675,42 @@ mod tests {
         assert_eq!(said(&first, &filter("combobox", "cargo t", 5)), None, "typing is echoed instead");
         assert_eq!(said(&first, &filter("combobox", "cargo", 99)), None);
         assert_eq!(said(&filter("listbox", "", 4), &filter("listbox", "", 5)), None, "the focus moves instead");
+    }
+
+    #[test]
+    fn dialogs_are_introduced_when_the_focus_moves_in() {
+        let on = |role: &str, fields: &str, focus| {
+            let mut tree = (*program(
+                &format!(
+                    r#"[{{"id":1,"role":"group","children":[2,3]}},
+                    {{"id":2,"role":"button","label":"Delete"}},
+                    {{"id":3,"role":"{role}","children":[4,5,6],{fields}}},
+                    {{"id":4,"role":"text","label":"Three files"}},
+                    {{"id":5,"role":"button","label":"Cancel"}},
+                    {{"id":6,"role":"dialog","label":"More","children":[7]}},
+                    {{"id":7,"role":"button","label":"Help"}}]"#
+                ),
+                BOTH,
+            )
+            .tree)
+                .clone();
+            tree.focus = focus;
+            tree
+        };
+        let named = r#""label":"Really","description":"No way back""#;
+        let alert = |focus| on("alertdialog", named, focus);
+        let said = |a: &Tree, b: &Tree| entered_dialog(Some(a), b).and_then(|id| introduce_dialog(b, id));
+        assert_eq!(said(&alert(2), &alert(5)).as_deref(), Some("Really, No way back, dialog"));
+        assert_eq!(entered_dialog(None, &alert(5)), Some(3), "it was there from the start");
+        assert_eq!(said(&alert(5), &alert(4)), None, "it's still in there");
+        assert_eq!(said(&alert(5), &alert(7)).as_deref(), Some("More, dialog"));
+        assert_eq!(said(&alert(7), &alert(5)), None, "it was in there all along");
+        assert_eq!(said(&alert(5), &alert(2)), None);
+        assert_eq!(said(&alert(2), &alert(3)), None, "the dialog has the focus itself");
+        assert_eq!(introduce_dialog(&alert(2), 3), None, "the focus has left again");
+        assert_eq!(said(&on("dialog", named, 2), &on("dialog", named, 5)).as_deref(), Some("Really, dialog"));
+        let by = r#""labelled_by":[2],"described_by":[4]"#;
+        assert_eq!(said(&on("alertdialog", by, 2), &on("alertdialog", by, 5)).as_deref(), Some("Delete, Three files, dialog"));
     }
 
     #[test]
