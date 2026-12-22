@@ -62,3 +62,15 @@ yet.
   VoiceOver then skipped the group. Box uses invisible stand-ins
   (`a11y_proxy`) instead. It has the same cause as #200: prepaint replay
   and deferral ignore `window.a11y`. It could be a comment there.
+
+## gpui (osc508 branch only)
+
+gpui 0.3.0 from crates.io, with two methods added to
+`A11ySubtreeBuilder` in `src/window/a11y.rs`, so Box can graft the tree a
+program sends with OSC 508 (see `crates/app/src/semantic.rs`) under the
+terminal:
+
+1. `push_descendant` adds a synthetic node below another synthetic node,
+   rather than directly under the element.
+2. `set_active_descendant` reports a synthetic node as focused in place of
+   the element, so VoiceOver follows the program's own focus.

@@ -6,3 +6,6 @@ members = ["crates/*"]
 # about focus inside the window. See vendor/README.md.
 [patch.crates-io]
 gpui_platform_macos = { path = "vendor/gpui_platform_macos" }
+# Lets a synthetic subtree nest and take the active descendant. See
+# vendor/README.md.
+gpui = { path = "vendor/gpui" }
