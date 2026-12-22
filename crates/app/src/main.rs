@@ -584,6 +584,8 @@ struct Workspace {
     program_tree: Option<Arc<osc508::tree::Tree>>,
     /// Waiting to say which dialog the program's focus moved into.
     dialog_task: Option<gpui::Task<()>>,
+    /// The names of the nodes the user is at in the program on screen.
+    renames: semantic::Renames,
     /// The focused pane's cursor line and the caret's index in it, given
     /// to VoiceOver as the terminal's text so it echoes typing.
     cursor_line: Option<(String, usize)>,
@@ -1106,6 +1108,7 @@ impl Workspace {
             program_announcement: Default::default(),
             program_tree: None,
             dialog_task: None,
+            renames: Default::default(),
             live_output: String::new(),
             cursor_line: None,
             pending_cursor_line: None,
@@ -1546,7 +1549,20 @@ impl Workspace {
                 said = taken;
             }
         }
-        let tree = self.focused_program().map(|p| p.tree);
+        let program = self.focused_program();
+        if let Some(wait) = self.renames.update(program.as_ref(), Instant::now(), announce::since_key()) {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |this, cx| {
+                    let program = this.focused_program();
+                    let Some(text) = this.renames.say(program.as_ref(), Instant::now()) else { return };
+                    this.program_announcement = (announce::next_live_value(&this.program_announcement.0, &text), false);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        let tree = program.map(|p| p.tree);
         let moved = self.program_tree.as_deref().zip(tree.as_deref()).and_then(|(old, new)| semantic::moved_to(old, new));
         let entered = tree.as_deref().and_then(|new| semantic::entered_dialog(self.program_tree.as_deref(), new));
         self.program_tree = tree;

@@ -13,8 +13,10 @@
 //! item (§7.10). AccessKit would move the focus to that item, so Box
 //! announces it instead.
 
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use accesskit::{Action, ActionData, Invalid, NodeId, Role, TextPosition, TextSelection, Toggled};
 use osc508::session::{Accepts, Request};
@@ -379,6 +381,118 @@ pub fn moved_to(before: &Tree, after: &Tree) -> Option<String> {
     (!said.is_empty()).then(|| said.join(", "))
 }
 
+/// What a screen reader says about a node, apart from its state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Text {
+    role: String,
+    name: String,
+    value: Option<String>,
+    help: Option<String>,
+}
+
+/// What the nodes that the user is at say: the focused one, and the current
+/// item of a text field. Live regions are announced anyway.
+fn texts_at_user(tree: &Tree) -> BTreeMap<u32, Text> {
+    let focus = focus_path(tree);
+    let shown = tree.shown();
+    let field = focus.first().filter(|n| n.id == tree.focus && is_editable(n));
+    let item = field.and_then(|n| n.active).filter(|a| shown.contains(a)).map(|a| path_to(tree, a));
+    let mut found = BTreeMap::new();
+    for path in [Some(focus), item].into_iter().flatten() {
+        let Some(node) = path.first().filter(|_| path.iter().all(|n| n.liveness() == Live::Off)) else { continue };
+        let position = node.pos.zip(node.size).map(|(pos, size)| format!("{pos} of {size}"));
+        let help = node.description.iter().cloned().chain(position).collect::<Vec<_>>().join(", ");
+        let has_value = !is_editable(node) && !node.protected && node.num.is_none();
+        found.insert(
+            node.id,
+            Text {
+                role: node.role.clone(),
+                name: name(tree, node),
+                value: node.value.clone().filter(|_| has_value),
+                help: (!help.is_empty()).then_some(help),
+            },
+        );
+    }
+    found
+}
+
+/// Decides when to say that a node the user is at has a new name (§11.2). It
+/// stays the same node, so nothing makes the platform read it again, and
+/// VoiceOver keeps quiet about a changed title.
+#[derive(Default)]
+pub struct Renames {
+    /// The program that the texts are from.
+    program: Option<u64>,
+    known: BTreeMap<u32, Text>,
+    said_at: Option<Instant>,
+    due: Option<Instant>,
+}
+
+impl Renames {
+    /// Lets VoiceOver begin on a focused node first, as with dialogs, and
+    /// lets an update that comes in parts arrive.
+    const DELAY: Duration = Duration::from_millis(150);
+    /// The least time between two, after a key press and without one. Names
+    /// that change by themselves, such as a percentage, would never stop
+    /// talking.
+    const GAP_AFTER_KEY: Duration = Duration::from_millis(500);
+    const GAP: Duration = Duration::from_secs(5);
+
+    /// Takes the tree on screen, and returns how long to wait before calling
+    /// `say`, if there's something new to wait for.
+    pub fn update(&mut self, program: Option<&Program>, now: Instant, since_key: Duration) -> Option<Duration> {
+        let key = program.map(|p| p.key);
+        if key != self.program {
+            *self = Self { program: key, ..Default::default() };
+        }
+        let texts = program.map(|p| texts_at_user(&p.tree)).unwrap_or_default();
+        if !self.known.keys().any(|id| texts.contains_key(id)) {
+            // The user went elsewhere, so what was said before is over.
+            self.said_at = None;
+        }
+        // The platform reads a node when the user gets to it.
+        self.known = texts
+            .iter()
+            .map(|(id, text)| (*id, self.known.get(id).filter(|old| old.role == text.role).unwrap_or(text).clone()))
+            .collect();
+        if texts.iter().all(|(id, text)| self.known[id].name == text.name) {
+            return None;
+        }
+        let gap_ends = self.said_at.map(|at| {
+            let key_since = since_key < now.saturating_duration_since(at);
+            at + if key_since { Self::GAP_AFTER_KEY } else { Self::GAP }
+        });
+        let due = (now + Self::DELAY).max(gap_ends.unwrap_or(now));
+        // A key press can bring it forward, and then the later call does
+        // nothing.
+        if self.due.is_some_and(|d| d <= due) {
+            return None;
+        }
+        self.due = Some(due);
+        Some(due - now)
+    }
+
+    /// What to say, given what the tree says by now.
+    pub fn say(&mut self, program: Option<&Program>, now: Instant) -> Option<String> {
+        let program = program.filter(|p| Some(p.key) == self.program)?;
+        self.due.take_if(|due| *due <= now)?;
+        let mut said = vec![];
+        for (id, text) in texts_at_user(&program.tree) {
+            let Some(old) = self.known.get_mut(&id).filter(|old| old.role == text.role && old.name != text.name) else { continue };
+            // The name, and what else is new along with it.
+            let value = text.value.iter().filter(|_| text.value != old.value);
+            let help = text.help.iter().filter(|_| text.help != old.help);
+            said.extend([&text.name].into_iter().chain(value).chain(help).filter(|t| !t.is_empty()).cloned());
+            *old = text;
+        }
+        if said.is_empty() {
+            return None;
+        }
+        self.said_at = Some(now);
+        Some(said.join(", "))
+    }
+}
+
 /// The node that's reported as focused, and those around it up to the root.
 fn focus_path(tree: &Tree) -> Vec<&Node> {
     let shown = tree.shown();
@@ -388,6 +502,11 @@ fn focus_path(tree: &Tree) -> Vec<&Node> {
     {
         id = node.active.filter(|a| shown.contains(a)).unwrap_or(id);
     }
+    path_to(tree, id)
+}
+
+/// A node, and those around it up to the root.
+fn path_to(tree: &Tree, mut id: u32) -> Vec<&Node> {
     let mut path: Vec<&Node> = tree.nodes.get(&id).map(|n| &**n).into_iter().collect();
     while id != tree.root {
         let Some(parent) = tree.nodes.values().find(|n| n.children.contains(&id)) else { break };
@@ -415,14 +534,21 @@ pub fn entered_dialog(before: Option<&Tree>, after: &Tree) -> Option<u32> {
 /// Browsers have VoiceOver say the same, in the same order.
 pub fn introduce_dialog(tree: &Tree, id: u32) -> Option<String> {
     let dialog = focus_path(tree).into_iter().find(|n| is_dialog(n)).filter(|n| n.id == id)?;
-    let texts = |ids: &[u32]| ids.iter().map(|i| text(tree, *i)).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(", ");
-    let mut said = vec![dialog.label.clone().unwrap_or_else(|| texts(&dialog.labelled_by))];
+    let mut said = vec![name(tree, dialog)];
     if dialog.role == "alertdialog" {
-        said.push(dialog.description.clone().unwrap_or_else(|| texts(&dialog.described_by)));
+        said.push(dialog.description.clone().unwrap_or_else(|| texts(tree, &dialog.described_by)));
     }
     said.push("dialog".into());
     said.retain(|s| !s.is_empty());
     Some(said.join(", "))
+}
+
+fn name(tree: &Tree, node: &Node) -> String {
+    node.label.clone().unwrap_or_else(|| texts(tree, &node.labelled_by))
+}
+
+fn texts(tree: &Tree, ids: &[u32]) -> String {
+    ids.iter().map(|i| text(tree, *i)).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(", ")
 }
 
 /// The text of a node and what's in it.
@@ -675,6 +801,82 @@ mod tests {
         assert_eq!(said(&first, &filter("combobox", "cargo t", 5)), None, "typing is echoed instead");
         assert_eq!(said(&first, &filter("combobox", "cargo", 99)), None);
         assert_eq!(said(&filter("listbox", "", 4), &filter("listbox", "", 5)), None, "the focus moves instead");
+    }
+
+    #[test]
+    fn new_names_are_said_where_the_user_is() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let ms = Duration::from_millis;
+        let never = Duration::from_secs(9999);
+        let button = |label: &str, fields: &str, focus| {
+            let mut p = program(
+                &format!(
+                    r#"[{{"id":1,"role":"group","children":[2,3]}},
+                    {{"id":2,"role":"button","label":"{label}"{fields}}},
+                    {{"id":3,"role":"button","label":"Other"}}]"#
+                ),
+                BOTH,
+            );
+            let mut tree = (*p.tree).clone();
+            tree.focus = focus;
+            p.tree = Arc::new(tree);
+            p
+        };
+        let b = |label: &str| button(label, "", 2);
+
+        let mut r = Renames::default();
+        assert_eq!(r.update(Some(&b("Pause")), at(0), never), None);
+        assert_eq!(r.update(Some(&b("Play")), at(1000), never), Some(ms(150)));
+        assert_eq!(r.update(Some(&b("Play")), at(1050), never), None, "already waiting");
+        assert_eq!(r.say(Some(&b("Play")), at(1100)), None, "too early");
+        assert_eq!(r.say(Some(&b("Play")), at(1150)).as_deref(), Some("Play"));
+        assert_eq!(r.say(Some(&b("Play")), at(1150)), None, "only once");
+        assert_eq!(r.update(Some(&b("Play")), at(1200), never), None);
+
+        // A name that keeps changing waits, less so after a key press.
+        assert_eq!(r.update(Some(&b("1%")), at(1250), never), Some(ms(4900)));
+        assert_eq!(r.update(Some(&b("2%")), at(1300), never), None);
+        assert_eq!(r.update(Some(&b("3%")), at(1350), ms(10)), Some(ms(300)));
+        assert_eq!(r.say(Some(&b("4%")), at(1650)).as_deref(), Some("4%"), "the latest");
+        assert_eq!(r.say(Some(&b("4%")), at(6150)), None);
+
+        // Not when it's back before it would be said, or the user has left.
+        r.update(Some(&b("Stop")), at(20_000), never);
+        r.update(Some(&b("4%")), at(20_050), never);
+        assert_eq!(r.say(Some(&b("4%")), at(20_150)), None);
+        r.update(Some(&b("Stop")), at(30_000), never);
+        assert_eq!(r.update(Some(&button("Stop", "", 3)), at(30_050), never), None);
+        assert_eq!(r.say(Some(&button("Stop", "", 3)), at(30_150)), None);
+        assert_eq!(r.update(Some(&b("Start")), at(31_000), never), None, "the focus moved there with it");
+
+        // Live regions say it themselves, and another program's nodes are others.
+        let live = |label| button(label, r#","live":"polite""#, 2);
+        let mut r = Renames::default();
+        r.update(Some(&live("Low")), at(0), never);
+        assert_eq!(r.update(Some(&live("High")), at(100), never), None);
+        r.update(Some(&b("Pause")), at(200), never);
+        let mut other = b("Play");
+        other.key += 1;
+        assert_eq!(r.update(Some(&other), at(300), never), None);
+
+        // A row with another item in it, focused or current.
+        for role in ["searchbox", "listbox"] {
+            let rows = |label: &str, pos| {
+                let mut p = filter(role, "", 4);
+                let mut tree = (*p.tree).clone();
+                let mut row = (*tree.nodes[&4]).clone();
+                (row.label, row.pos) = (Some(label.into()), Some(pos));
+                tree.nodes.insert(4, row.into());
+                tree.focus = 2;
+                p.tree = Arc::new(tree);
+                p
+            };
+            let mut r = Renames::default();
+            r.update(Some(&rows("cedar", 1)), at(0), never);
+            assert!(r.update(Some(&rows("dune", 2)), at(100), never).is_some(), "{role}");
+            assert_eq!(r.say(Some(&rows("dune", 2)), at(250)).as_deref(), Some("dune, 2 of 2"), "{role}");
+        }
     }
 
     #[test]
