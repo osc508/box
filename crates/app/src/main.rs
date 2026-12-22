@@ -580,6 +580,8 @@ struct Workspace {
     /// The last thing a program asked to have announced, and whether it
     /// should interrupt.
     program_announcement: (String, bool),
+    /// The tree last on screen, to tell when its current item changes.
+    program_tree: Option<Arc<osc508::tree::Tree>>,
     /// The focused pane's cursor line and the caret's index in it, given
     /// to VoiceOver as the terminal's text so it echoes typing.
     cursor_line: Option<(String, usize)>,
@@ -1100,6 +1102,7 @@ impl Workspace {
             announce_task: None,
             announce_via: announce::Via::from_env(),
             program_announcement: Default::default(),
+            program_tree: None,
             live_output: String::new(),
             cursor_line: None,
             pending_cursor_line: None,
@@ -1531,7 +1534,7 @@ impl Workspace {
     }
 
     /// Takes what programs asked to have announced, keeping what came from
-    /// the one on screen.
+    /// the one on screen, along with the item its user moved to.
     fn take_program_announcements(&mut self) {
         let mut said = vec![];
         for (session, term) in &self.terminals {
@@ -1540,11 +1543,15 @@ impl Workspace {
                 said = taken;
             }
         }
-        if said.is_empty() {
+        let tree = self.focused_program().map(|p| p.tree);
+        let moved = self.program_tree.as_deref().zip(tree.as_deref()).and_then(|(old, new)| semantic::moved_to(old, new));
+        self.program_tree = tree;
+        if said.is_empty() && moved.is_none() {
             return;
         }
-        let assertive = said.iter().any(|a| a.assertive);
-        let text = said.into_iter().map(|a| a.text).collect::<Vec<_>>().join("\n");
+        // Moving interrupts, as it does when the focus moves.
+        let assertive = moved.is_some() || said.iter().any(|a| a.assertive);
+        let text = moved.into_iter().chain(said.into_iter().map(|a| a.text)).collect::<Vec<_>>().join("\n");
         // Not logged, unlike Box's own announcements (§12.4).
         self.program_announcement = (announce::next_live_value(&self.program_announcement.0, &text), assertive);
     }

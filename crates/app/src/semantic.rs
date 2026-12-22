@@ -7,6 +7,11 @@
 //! Trees only arrive in the terminal's own output, so programs in zellij
 //! panes need a zellij that speaks the protocol (the OSC 508 zellij),
 //! which sends one tree composed from its panes.
+//!
+//! While a text field filters a list, the focus stays in the field so that
+//! VoiceOver echoes what's typed, and the field's `active` names the current
+//! item (§7.10). AccessKit would move the focus to that item, so Box
+//! announces it instead.
 
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
@@ -306,7 +311,7 @@ impl Program {
                 set(&mut node, ids);
             }
         }
-        if let Some(active) = wire.active.filter(|a| self.tree.nodes.contains_key(a)) {
+        if let Some(active) = wire.active.filter(|a| !is_editable(wire) && self.tree.nodes.contains_key(a)) {
             node.set_active_descendant(self.node_id(active));
         }
         if let Some(bounds) = cells.and_then(|c| self.bounds(wire, c)) {
@@ -354,6 +359,29 @@ fn standard_name(action: Action) -> Option<&'static str> {
         Action::ShowContextMenu => "show_context_menu",
         _ => return None,
     })
+}
+
+/// What to announce when the user moves through the items of the text field
+/// they're in, such as search results. Nothing while they type: that would
+/// talk over the echo.
+pub fn moved_to(before: &Tree, after: &Tree) -> Option<String> {
+    let (old, new) = (before.nodes.get(&before.focus)?, after.nodes.get(&after.focus)?);
+    if old.id != new.id || !is_editable(new) || old.value != new.value || old.active == new.active {
+        return None;
+    }
+    let item = after.nodes.get(&new.active?).filter(|n| !n.hidden)?;
+    let position = item.pos.zip(item.size).map(|(pos, size)| format!("{pos} of {size}"));
+    let said: Vec<_> = item.label.iter().chain(&item.value).chain(&item.description).cloned().chain(position).collect();
+    (!said.is_empty()).then(|| said.join(", "))
+}
+
+/// Whether the user can type in the node.
+fn is_editable(node: &Node) -> bool {
+    match node.role.as_str() {
+        "textbox" | "searchbox" => true,
+        "combobox" => (node.value.is_some() || node.sel.is_some()) && !node.readonly,
+        _ => false,
+    }
 }
 
 fn is_text_field(node: &Node) -> bool {
@@ -411,7 +439,7 @@ fn role(node: &Node) -> Role {
         "textbox" if node.multiline => Role::MultilineTextInput,
         "textbox" => Role::TextInput,
         "searchbox" => Role::SearchInput,
-        "combobox" if node.value.is_some() && !node.readonly => Role::EditableComboBox,
+        "combobox" if is_editable(node) => Role::EditableComboBox,
         "combobox" => Role::ComboBox,
         "slider" => Role::Slider,
         "spinbutton" => Role::SpinButton,
@@ -529,6 +557,39 @@ mod tests {
         assert_eq!(offered(Accepts { numeric: true, text: false }, 2), []);
         assert_eq!(offered(BOTH, 2).len(), 2);
         assert_eq!(offered(BOTH, 4), [Action::Click]);
+    }
+
+    fn filter(role: &str, value: &str, active: u32) -> Program {
+        program(
+            &format!(
+                r#"[{{"id":1,"role":"group","children":[2,3]}},
+                {{"id":2,"role":"{role}","label":"Search","value":"{value}","controls":[3],"active":{active}}},
+                {{"id":3,"role":"listbox","children":[4,5]}},
+                {{"id":4,"role":"option","label":"cargo build","pos":1,"size":2}},
+                {{"id":5,"role":"option","label":"cargo test","pos":2,"size":2}}]"#
+            ),
+            BOTH,
+        )
+    }
+
+    #[test]
+    fn text_fields_keep_the_focus_from_their_active_item() {
+        for role in ["textbox", "searchbox", "combobox"] {
+            assert_eq!(built(&filter(role, "cargo", 4), 2).active_descendant(), None, "{role}");
+        }
+        let p = filter("listbox", "", 4);
+        assert_eq!(built(&p, 2).active_descendant(), Some(p.node_id(4)));
+    }
+
+    #[test]
+    fn moving_through_a_text_fields_items_is_announced() {
+        let said = |a: &Program, b: &Program| moved_to(&a.tree, &b.tree);
+        let first = filter("combobox", "cargo", 4);
+        assert_eq!(said(&first, &filter("combobox", "cargo", 5)).as_deref(), Some("cargo test, 2 of 2"));
+        assert_eq!(said(&first, &first), None);
+        assert_eq!(said(&first, &filter("combobox", "cargo t", 5)), None, "typing is echoed instead");
+        assert_eq!(said(&first, &filter("combobox", "cargo", 99)), None);
+        assert_eq!(said(&filter("listbox", "", 4), &filter("listbox", "", 5)), None, "the focus moves instead");
     }
 
     #[test]
