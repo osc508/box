@@ -25,6 +25,11 @@ pub fn encode(bytes: &[u8]) -> String {
     STANDARD.encode(bytes)
 }
 
+/// A chunk's number. Rust's own parser would also take a sign (§3.1).
+fn digits(text: &str) -> Option<u32> {
+    text.bytes().all(|b| b.is_ascii_digit()).then(|| text.parse().ok())?
+}
+
 pub fn decode(base64: &[u8]) -> Option<Vec<u8>> {
     DECODER.decode(base64).ok()
 }
@@ -145,8 +150,8 @@ impl Assembler {
         for (key, value) in params.split(':').filter_map(|p| p.split_once('=')) {
             match key {
                 "t" => kind = Some(value),
-                "i" => id = value.parse::<u32>().ok().filter(|i| *i < 1 << 31),
-                "n" => index = value.parse::<u32>().ok(),
+                "i" => id = digits(value).filter(|i| *i < 1 << 31),
+                "n" => index = digits(value),
                 "m" => more = value == "1",
                 "f" => full = value == "1",
                 _ => {}

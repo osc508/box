@@ -3,10 +3,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-use crate::tree::{Live, Reject, Tree, clean_text};
+use crate::tree::{Live, Reject, Tree, Update, clean_text};
 use crate::{CHUNK_BYTES, FLAGS, MAX_NODES, MESSAGE_BYTES, VERSION};
 
 /// How long to wait for the full update a `demand` asks for before
@@ -60,6 +59,8 @@ pub const NUMERIC_ACTIONS: [(&str, u16); 11] = [
     ("dismiss", 11),
 ];
 const CUSTOM: u16 = 12;
+/// The standard actions sent as text.
+pub const TEXT_ACTIONS: [&str; 2] = ["set_value", "set_selection"];
 
 /// A message to the program (§5).
 #[derive(Clone, Debug, PartialEq)]
@@ -274,20 +275,22 @@ impl Session {
     }
 
     fn update(&mut self, json: &[u8], flagged: bool, now: Instant) {
-        let update: Result<crate::tree::Update, _> = serde_json::from_slice(json);
+        let update = Update::parse(json);
+        if let Err(why @ Reject::Incomplete { .. }) = &update {
+            // As if it never came: the tree stays, and so does the retry.
+            self.note(format!("discarded update: {why}"));
+            return;
+        }
         let full = update.as_ref().map_or(flagged, |u| u.full);
         if flagged != full {
             self.note("rejected update: f doesn't match full");
             return;
         }
         // Until the full update comes, only a full one can be used.
-        if !full && update.is_ok() && self.waiting.is_some() {
+        if !full && self.waiting.is_some() {
             return;
         }
-        let result = update
-            // serde's messages can quote the input, so only say where.
-            .map_err(|e| Reject::Malformed(format!("JSON at line {} column {}", e.line(), e.column())))
-            .and_then(|u| Tree::apply(self.tree.as_deref(), u));
+        let result = update.and_then(|u| Tree::apply(self.tree.as_deref(), u));
         match result {
             Ok(tree) => {
                 if full {
@@ -313,14 +316,11 @@ impl Session {
     }
 
     fn announce(&mut self, json: &[u8], now: Instant) {
-        #[derive(Deserialize)]
-        struct Wire {
-            text: String,
-            priority: Option<Live>,
-        }
-        let Some((text, priority)) =
-            serde_json::from_slice::<Wire>(json).ok().and_then(|w| Some((clean_text(w.text)?, w.priority)))
-        else {
+        let read = |from: Map<String, Value>| {
+            let text = clean_text(from.get("text")?.as_str()?.to_owned())?;
+            Some((text, from.get("priority").and_then(Live::parse)))
+        };
+        let Some((text, priority)) = serde_json::from_slice(json).ok().and_then(read) else {
             self.note("rejected announcement");
             return;
         };

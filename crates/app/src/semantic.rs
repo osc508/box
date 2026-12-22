@@ -481,7 +481,7 @@ mod tests {
 
     fn program(nodes: &str, accepts: Accepts) -> Program {
         let json = format!(r#"{{"full":true,"seq":1,"root":1,"focus":2,"name":"atuin","region":{{"rows":3}},"nodes":{nodes}}}"#);
-        let tree = Tree::apply(None, serde_json::from_str(&json).unwrap()).unwrap();
+        let tree = Tree::apply(None, osc508::tree::Update::parse(json.as_bytes()).unwrap()).unwrap();
         Program { terminal: None, tree: Arc::new(tree), accepts, key: 1 }
     }
 
@@ -620,7 +620,7 @@ mod tests {
             table grid row rowgroup cell gridcell columnheader rowheader dialog alertdialog tooltip"
             .split_whitespace()
         {
-            let node: Node = serde_json::from_value(serde_json::json!({"id": 1, "role": name})).unwrap();
+            let node = Node::parse(&serde_json::json!({"id": 1, "role": name})).unwrap();
             assert_ne!(role(&node), Role::GenericContainer, "{name}");
         }
     }

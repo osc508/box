@@ -3,9 +3,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use serde::{Deserialize, Deserializer};
+use serde_json::{Map, Value};
 
 use crate::MAX_NODES;
+use crate::session::{NUMERIC_ACTIONS, TEXT_ACTIONS};
 
 const MAX_DEPTH: usize = 64;
 const MAX_CHILDREN: usize = 2000;
@@ -20,46 +21,74 @@ pub enum Checked {
     Mixed,
 }
 
-impl<'de> Deserialize<'de> for Checked {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Wire {
-            Bool(bool),
-            Text(String),
-        }
-        match Wire::deserialize(d)? {
-            Wire::Bool(true) => Ok(Self::True),
-            Wire::Bool(false) => Ok(Self::False),
-            Wire::Text(s) if s == "mixed" => Ok(Self::Mixed),
-            Wire::Text(_) => Err(serde::de::Error::custom("checked must be true, false or \"mixed\"")),
+impl Checked {
+    fn parse(from: &Value) -> Option<Self> {
+        match from {
+            Value::Bool(true) => Some(Self::True),
+            Value::Bool(false) => Some(Self::False),
+            Value::String(s) if s == "mixed" => Some(Self::Mixed),
+            _ => None,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Live {
     Off,
     Polite,
     Assertive,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+impl Live {
+    pub(crate) fn parse(from: &Value) -> Option<Self> {
+        match from.as_str()? {
+            "off" => Some(Self::Off),
+            "polite" => Some(Self::Polite),
+            "assertive" => Some(Self::Assertive),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct CustomAction {
     pub id: u16,
     pub label: String,
 }
 
+impl CustomAction {
+    fn parse(from: &Value) -> Option<Self> {
+        let id = from.get("id").and_then(count)?.try_into().ok().filter(|id| *id > 0)?;
+        Some(Self { id, label: from.get("label")?.as_str()?.to_owned() })
+    }
+}
+
+fn is_action(name: &str) -> bool {
+    TEXT_ACTIONS.contains(&name) || NUMERIC_ACTIONS.iter().any(|(n, _)| *n == name)
+}
+
 /// A caret or selection, in code points into the node's value.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selection {
     pub anchor: usize,
     pub focus: usize,
 }
 
-/// A node as sent (§7.3). Unknown fields are ignored.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+impl Selection {
+    fn parse(from: &Value) -> Option<Self> {
+        let offset = |key| from.get(key).and_then(count).map(|n| n as usize);
+        Some(Self { anchor: offset("anchor")?, focus: offset("focus")? })
+    }
+}
+
+fn bounds(from: &Value) -> Option<[i32; 4]> {
+    let cell = |v: &Value| i32::try_from(integer(v)?).ok().filter(|n| n.abs() <= 65535);
+    let cells: Option<Vec<i32>> = from.as_array()?.iter().map(cell).collect();
+    cells?.try_into().ok().filter(|[_, _, cols, rows]: &[i32; 4]| *cols >= 0 && *rows >= 0)
+}
+
+/// A node (§7.3), without the fields that couldn't be used (§8.6).
+#[derive(Clone, Debug, PartialEq)]
 pub struct Node {
     pub id: u32,
     pub role: String,
@@ -67,33 +96,21 @@ pub struct Node {
     pub value: Option<String>,
     pub description: Option<String>,
     pub placeholder: Option<String>,
-    #[serde(default)]
     pub children: Vec<u32>,
-    #[serde(default)]
     pub actions: Vec<String>,
-    #[serde(default)]
     pub custom_actions: Vec<CustomAction>,
     pub selected: Option<bool>,
     pub checked: Option<Checked>,
     pub expanded: Option<bool>,
     pub pressed: Option<bool>,
-    #[serde(default)]
     pub busy: bool,
-    #[serde(default)]
     pub disabled: bool,
-    #[serde(default)]
     pub hidden: bool,
-    #[serde(default)]
     pub required: bool,
-    #[serde(default)]
     pub invalid: bool,
-    #[serde(default)]
     pub protected: bool,
-    #[serde(default)]
     pub multiline: bool,
-    #[serde(default)]
     pub multiselectable: bool,
-    #[serde(default)]
     pub readonly: bool,
     pub num: Option<f64>,
     pub min: Option<f64>,
@@ -107,11 +124,8 @@ pub struct Node {
     pub row: Option<usize>,
     pub col: Option<usize>,
     pub live: Option<Live>,
-    #[serde(default)]
     pub labelled_by: Vec<u32>,
-    #[serde(default)]
     pub described_by: Vec<u32>,
-    #[serde(default)]
     pub controls: Vec<u32>,
     pub active: Option<u32>,
     pub sel: Option<Selection>,
@@ -120,7 +134,103 @@ pub struct Node {
     pub lang: Option<String>,
 }
 
+/// A number without a fraction, however it's written: `2.0` is 2.
+fn integer(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_f64().filter(|n| n.fract() == 0.0 && n.abs() < 2f64.powi(53)).map(|n| n as i64))
+}
+
+fn count(v: &Value) -> Option<u32> {
+    integer(v)?.try_into().ok()
+}
+
+fn node_id(v: &Value) -> Option<u32> {
+    count(v).filter(|id| *id > 0)
+}
+
+/// A list the tree depends on, so it can't be ignored if it's wrong.
+fn list<'a>(from: &'a Map<String, Value>, key: &'static str) -> Result<&'a [Value], Reject> {
+    match from.get(key) {
+        None | Some(Value::Null) => Ok(&[]),
+        Some(Value::Array(items)) => Ok(items),
+        Some(_) => Err(Reject::Invalid(key)),
+    }
+}
+
 impl Node {
+    /// Reads a node, leaving out what can't be used. Only a mistake in
+    /// what the tree's shape depends on, a broken limit (§13) or a control
+    /// character (§12.1) is an error (§8.6).
+    pub fn parse(from: &Value) -> Result<Self, Reject> {
+        let from = from.as_object().ok_or(Reject::Invalid("node"))?;
+        let id = from.get("id").and_then(node_id).ok_or(Reject::Invalid("id"))?;
+        let children = list(from, "children")?;
+        if children.len() > MAX_CHILDREN {
+            return Err(Reject::Node(id, "too many children"));
+        }
+        let text = |key: &str| from.get(key)?.as_str().map(str::to_owned);
+        let state = |key: &str| from.get(key)?.as_bool();
+        let flag = |key: &str| state(key).unwrap_or(false);
+        let number = |key: &str| from.get(key)?.as_f64().filter(|n| n.is_finite());
+        let index = |key: &str| from.get(key).and_then(count).map(|n| n as usize);
+        let ordinal = |key: &str| index(key).filter(|n| *n > 0);
+        let items = |key: &str| from.get(key).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+        let ids = |key: &str| items(key).iter().filter_map(node_id).collect();
+
+        let actions: Vec<&str> = items("actions").iter().filter_map(Value::as_str).collect();
+        if actions.iter().any(|a| a.contains(char::is_control)) {
+            return Err(Reject::Node(id, "control character in actions"));
+        }
+        if items("custom_actions").len() > MAX_CUSTOM_ACTIONS {
+            return Err(Reject::Node(id, "too many custom_actions"));
+        }
+        let mut node = Node {
+            id,
+            role: text("role").unwrap_or_else(|| "generic".into()),
+            label: text("label"),
+            value: text("value"),
+            description: text("description"),
+            placeholder: text("placeholder"),
+            children: children.iter().map(node_id).collect::<Option<_>>().ok_or(Reject::Node(id, "bad child"))?,
+            actions: actions.into_iter().filter(|a| is_action(a)).map(str::to_owned).collect(),
+            custom_actions: items("custom_actions").iter().filter_map(CustomAction::parse).collect(),
+            selected: state("selected"),
+            checked: from.get("checked").and_then(Checked::parse),
+            expanded: state("expanded"),
+            pressed: state("pressed"),
+            busy: flag("busy"),
+            disabled: flag("disabled"),
+            hidden: flag("hidden"),
+            required: flag("required"),
+            invalid: flag("invalid"),
+            // Any mistake counts as true, so it can't expose a password.
+            protected: !matches!(from.get("protected"), None | Some(Value::Null | Value::Bool(false))),
+            multiline: flag("multiline"),
+            multiselectable: flag("multiselectable"),
+            readonly: flag("readonly"),
+            num: number("num"),
+            min: number("min"),
+            max: number("max"),
+            step: number("step"),
+            pos: ordinal("pos"),
+            size: index("size"),
+            level: ordinal("level"),
+            rows: index("rows"),
+            cols: index("cols"),
+            row: index("row"),
+            col: index("col"),
+            live: from.get("live").and_then(Live::parse),
+            labelled_by: ids("labelled_by"),
+            described_by: ids("described_by"),
+            controls: ids("controls"),
+            active: from.get("active").and_then(node_id),
+            sel: from.get("sel").and_then(Selection::parse),
+            bounds: from.get("bounds").and_then(bounds),
+            lang: text("lang"),
+        };
+        node.sanitise()?;
+        Ok(node)
+    }
+
     /// Live region politeness, including what the role implies (§7.4).
     pub fn liveness(&self) -> Live {
         self.live.unwrap_or(match self.role.as_str() {
@@ -134,18 +244,13 @@ impl Node {
         self.actions.iter().any(|a| a == action)
     }
 
-    /// Checks the limits (§13) and makes the text safe to show (§12.1).
+    /// Checks the text against the limits (§13) and makes it safe to show
+    /// (§12.1).
     fn sanitise(&mut self) -> Result<(), Reject> {
         let id = self.id;
         let bad = |why| Err(Reject::Node(id, why));
-        if id == 0 {
-            return bad("id 0 is reserved");
-        }
-        if self.children.len() > MAX_CHILDREN {
-            return bad("too many children");
-        }
-        if self.custom_actions.len() > MAX_CUSTOM_ACTIONS || self.custom_actions.iter().any(|a| a.id == 0) {
-            return bad("bad custom_actions");
+        if self.role.contains(char::is_control) {
+            return bad("control character in role");
         }
         let short = [&mut self.label, &mut self.description, &mut self.placeholder, &mut self.lang];
         let labels = self.custom_actions.iter_mut().map(|a| &mut a.label);
@@ -196,8 +301,7 @@ pub(crate) fn clean_text(mut text: String) -> Option<String> {
     (text.len() <= MAX_TEXT && clean(&mut text, false)).then_some(text)
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Presentation {
     /// The tree stands in for the surface's cells.
     #[default]
@@ -209,47 +313,86 @@ pub enum Presentation {
 /// An inline program's part of the screen: `rows` rows, with the cursor on
 /// row `cursor` of them once a frame is drawn, the last one if it's left
 /// out (§7.5).
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Region {
     pub rows: usize,
-    #[serde(default)]
     pub cursor: Option<usize>,
 }
 
 impl Region {
+    fn parse(from: &Value) -> Option<Self> {
+        let rows = from.get("rows").and_then(count).filter(|n| (1..=65535).contains(n))?;
+        let cursor = from.get("cursor").and_then(count).filter(|n| *n < rows);
+        Some(Self { rows: rows as usize, cursor: cursor.map(|n| n as usize) })
+    }
+
     /// How many rows above the cursor's the region starts.
     pub fn above(self) -> usize {
         self.cursor.unwrap_or(self.rows.saturating_sub(1))
     }
 }
 
-/// An update as sent (§8.1).
-#[derive(Clone, Debug, Deserialize)]
+/// An update (§8.1), without the fields that couldn't be used (§8.6).
+#[derive(Clone, Debug)]
 pub struct Update {
     pub seq: u64,
-    #[serde(default)]
     pub full: bool,
     root: Option<u32>,
     focus: Option<u32>,
     name: Option<String>,
     presentation: Option<Presentation>,
     /// `None` when absent, `Some(None)` when null.
-    #[serde(default, deserialize_with = "present")]
     region: Option<Option<Region>>,
-    #[serde(default)]
     nodes: Vec<Node>,
-    #[serde(default)]
+    /// Ids that no node can have are left out.
     removed: Vec<u32>,
 }
 
-fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<Region>>, D::Error> {
-    Option::deserialize(d).map(Some)
+impl Update {
+    /// Reads a payload. `Reject::Incomplete` means it didn't decode, which
+    /// is no reason to drop the tree there is (§3.3).
+    pub fn parse(json: &[u8]) -> Result<Self, Reject> {
+        // serde's messages can quote the input, so only say where.
+        let from: Map<String, Value> =
+            serde_json::from_slice(json).map_err(|e| Reject::Incomplete { line: e.line(), column: e.column() })?;
+        let nodes = list(&from, "nodes")?;
+        if nodes.len() > MAX_NODES {
+            return Err(Reject::TooManyNodes(nodes.len()));
+        }
+        let removed: Option<Vec<i64>> = list(&from, "removed")?.iter().map(integer).collect();
+        Ok(Self {
+            seq: from.get("seq").and_then(integer).and_then(|n| n.try_into().ok()).filter(|n| *n < 1 << 53).ok_or(Reject::Invalid("seq"))?,
+            full: from.get("full").and_then(Value::as_bool).unwrap_or(false),
+            root: match from.get("root") {
+                None | Some(Value::Null) => None,
+                Some(root) => Some(node_id(root).ok_or(Reject::Invalid("root"))?),
+            },
+            // One that can't be an id names no node, like 0.
+            focus: from.get("focus").and_then(integer).map(|n| n.try_into().unwrap_or(0)),
+            name: from.get("name").and_then(Value::as_str).map(str::to_owned),
+            presentation: match from.get("presentation").and_then(Value::as_str) {
+                Some("replace") => Some(Presentation::Replace),
+                Some("supplement") => Some(Presentation::Supplement),
+                _ => None,
+            },
+            region: match from.get("region") {
+                Some(Value::Null) => Some(None),
+                region => region.and_then(Region::parse).map(Some),
+            },
+            nodes: nodes.iter().map(Node::parse).collect::<Result<_, _>>()?,
+            removed: removed.ok_or(Reject::Invalid("removed"))?.into_iter().filter_map(|n| n.try_into().ok()).collect(),
+        })
+    }
 }
 
 /// Why an update was discarded. Never includes the update's text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reject {
-    Malformed(String),
+    /// The payload isn't a JSON object.
+    Incomplete { line: usize, column: usize },
+    /// A field the tree depends on is missing or wrong.
+    Invalid(&'static str),
+    BadName,
     /// An incremental update that doesn't follow the last one applied.
     OutOfSequence { expected: Option<u64>, got: u64 },
     Missing(&'static str),
@@ -260,7 +403,9 @@ pub enum Reject {
 impl std::fmt::Display for Reject {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Malformed(why) => write!(f, "malformed: {why}"),
+            Self::Incomplete { line, column } => write!(f, "bad JSON at line {line} column {column}"),
+            Self::Invalid(field) => write!(f, "invalid {field}"),
+            Self::BadName => write!(f, "name too long, or has a control character"),
             Self::OutOfSequence { expected: Some(e), got } => write!(f, "seq {got}, expected {e}"),
             Self::OutOfSequence { expected: None, got } => write!(f, "incremental seq {got} with no tree"),
             Self::Missing(field) => write!(f, "full update without {field}"),
@@ -307,19 +452,15 @@ impl Tree {
         };
         tree.seq = update.seq;
         if let Some(name) = update.name {
-            tree.name = clean_text(name).ok_or(Reject::Malformed("bad name".into()))?;
+            tree.name = clean_text(name).ok_or(Reject::BadName)?;
         }
         tree.root = update.root.unwrap_or(tree.root);
         tree.focus = update.focus.unwrap_or(tree.focus);
         tree.presentation = update.presentation.unwrap_or(tree.presentation);
         tree.region = update.region.unwrap_or(tree.region);
 
-        if update.nodes.len() > MAX_NODES {
-            return Err(Reject::TooManyNodes(update.nodes.len()));
-        }
         let mut sent = HashSet::new();
-        for mut node in update.nodes {
-            node.sanitise()?;
+        for node in update.nodes {
             if !sent.insert(node.id) {
                 return Err(Reject::Node(node.id, "sent twice in one update"));
             }
@@ -365,7 +506,7 @@ mod tests {
     use super::*;
 
     fn update(json: &str) -> Update {
-        serde_json::from_str(json).unwrap()
+        Update::parse(json.as_bytes()).unwrap()
     }
 
     fn full() -> Tree {
@@ -376,7 +517,7 @@ mod tests {
     }
 
     fn apply(json: &str) -> Result<Tree, Reject> {
-        Tree::apply(Some(&full()), update(json))
+        Tree::apply(Some(&full()), Update::parse(json.as_bytes())?)
     }
 
     #[test]
@@ -423,7 +564,7 @@ mod tests {
                 .map(|i| if i < n { serde_json::json!({"id":i,"role":"group","children":[i+1]}) } else { serde_json::json!({"id":i,"role":"group"}) })
                 .collect();
             let json = serde_json::json!({"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":nodes});
-            Tree::apply(None, serde_json::from_value(json).unwrap())
+            Tree::apply(None, update(&json.to_string()))
         };
         assert!(chain(64).is_ok());
         assert_eq!(chain(65).unwrap_err(), Reject::Node(65, "too deep"));

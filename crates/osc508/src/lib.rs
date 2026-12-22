@@ -2,7 +2,7 @@
 //! describe their interface as a tree of controls, and the terminal hands
 //! it to screen readers and other consumers.
 //!
-//! Section numbers refer to draft 0.3.12 of the specification,
+//! Section numbers refer to draft 0.3.15 of the specification,
 //! <https://osc508.github.io/spec/>.
 //!
 //! - [`tree`]: the node model, and applying full and incremental updates.
