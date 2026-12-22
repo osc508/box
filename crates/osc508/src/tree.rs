@@ -480,6 +480,29 @@ impl Tree {
         Ok(tree)
     }
 
+    /// The nodes that are exposed: not hidden, nor inside one that is.
+    pub fn shown(&self) -> HashSet<u32> {
+        let mut shown = HashSet::new();
+        let mut todo = vec![self.root];
+        while let Some(id) = todo.pop() {
+            if let Some(node) = self.nodes.get(&id).filter(|n| !n.hidden) {
+                shown.insert(id);
+                todo.extend(&node.children);
+            }
+        }
+        shown
+    }
+
+    /// The focused node, or if it isn't in `shown`, the nearest one around it
+    /// that is. The root if there's none.
+    pub fn shown_focus(&self, shown: &HashSet<u32>) -> u32 {
+        let mut focus = self.focus;
+        while !shown.contains(&focus) && focus != self.root {
+            focus = self.nodes.values().find(|n| n.children.contains(&focus)).map_or(self.root, |n| n.id);
+        }
+        focus
+    }
+
     /// Every node under the root, checking the tree's shape on the way.
     /// Accessibility APIs can't take a node with two parents, or a cycle.
     fn walk(&self) -> Result<HashSet<u32>, Reject> {

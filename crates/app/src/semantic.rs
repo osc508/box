@@ -163,13 +163,19 @@ impl Program {
                 builder.push_descendant(id, node);
             }
         }
-        builder.set_active_descendant(self.node_id(self.tree.focus));
+        builder.set_active_descendant(self.node_id(self.tree.shown_focus(&self.tree.shown())));
     }
 
     fn build(&self, cells: Option<Cells>) -> Vec<(NodeId, accesskit::Node)> {
         let mut built = vec![];
+        let shown = self.tree.shown();
         for wire in self.tree.nodes.values() {
             let mut node = self.translate(wire, cells);
+            // One that's hidden is ignored, and so is any but the focus's own
+            // (§7.10). AccessKit would show it, because it had the focus.
+            if let Some(active) = wire.active.filter(|a| wire.id == self.tree.focus && !is_editable(wire) && shown.contains(a)) {
+                node.set_active_descendant(self.node_id(active));
+            }
             let mut children: Vec<_> = wire.children.iter().map(|c| self.node_id(*c)).collect();
             if let Some(value) = wire.value.as_deref().filter(|_| is_text_field(wire)) {
                 let lines = lines(value);
@@ -311,9 +317,6 @@ impl Program {
                 set(&mut node, ids);
             }
         }
-        if let Some(active) = wire.active.filter(|a| !is_editable(wire) && self.tree.nodes.contains_key(a)) {
-            node.set_active_descendant(self.node_id(active));
-        }
         if let Some(bounds) = cells.and_then(|c| self.bounds(wire, c)) {
             node.set_bounds(bounds);
         }
@@ -369,7 +372,8 @@ pub fn moved_to(before: &Tree, after: &Tree) -> Option<String> {
     if old.id != new.id || !is_editable(new) || old.value != new.value || old.active == new.active {
         return None;
     }
-    let item = after.nodes.get(&new.active?).filter(|n| !n.hidden)?;
+    let shown = after.shown();
+    let item = after.nodes.get(&new.active?).filter(|n| shown.contains(&n.id) && shown.contains(&new.id))?;
     let position = item.pos.zip(item.size).map(|(pos, size)| format!("{pos} of {size}"));
     let said: Vec<_> = item.label.iter().chain(&item.value).chain(&item.description).cloned().chain(position).collect();
     (!said.is_empty()).then(|| said.join(", "))
@@ -579,6 +583,33 @@ mod tests {
         }
         let p = filter("listbox", "", 4);
         assert_eq!(built(&p, 2).active_descendant(), Some(p.node_id(4)));
+    }
+
+    #[test]
+    fn nothing_in_a_hidden_node_has_the_focus() {
+        let nodes = |hidden| {
+            format!(
+                r#"[{{"id":1,"role":"group","children":[2,3]}},
+                {{"id":2,"role":"listbox","active":5}},
+                {{"id":3,"role":"group","children":[4],"hidden":{hidden}}},
+                {{"id":4,"role":"group","children":[5]}},
+                {{"id":5,"role":"button","label":"Behind"}}]"#
+            )
+        };
+        let focus = |p: &Program| p.tree.shown_focus(&p.tree.shown());
+        let on = |hidden, focus| {
+            let mut p = program(&nodes(hidden), BOTH);
+            let mut tree = (*p.tree).clone();
+            tree.focus = focus;
+            p.tree = Arc::new(tree);
+            p
+        };
+        let p = on(true, 2);
+        assert_eq!((focus(&p), built(&p, 2).active_descendant()), (2, None));
+        let p = on(false, 2);
+        assert_eq!((focus(&p), built(&p, 2).active_descendant()), (2, Some(p.node_id(5))));
+        assert_eq!(focus(&on(true, 5)), 1);
+        assert_eq!(focus(&on(false, 5)), 5);
     }
 
     #[test]
