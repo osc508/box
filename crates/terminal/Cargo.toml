@@ -7,4 +7,5 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 alacritty_terminal = "0.26"
 anyhow = "1.0.105"
+osc508 = { version = "0.1.0", path = "../osc508" }
 portable-pty = "0.9"

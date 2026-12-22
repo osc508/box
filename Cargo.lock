@@ -522,6 +522,7 @@ name = "box"
 version = "0.1.0"
 dependencies = [
  "accesskit",
+ "accesskit_consumer",
  "anyhow",
  "block2 0.6.2",
  "futures",
@@ -533,7 +534,9 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "objc2-user-notifications",
+ "osc508",
  "procinfo",
+ "serde_json",
  "terminal",
  "zellij",
 ]
@@ -1546,8 +1549,6 @@ dependencies = [
 [[package]]
 name = "gpui"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92c8921628e3982138048a3f759d156040a440ca299c99977a8472e4c311035c"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -3479,6 +3480,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "osc508"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "libc",
+ "serde",
+ "serde_json",
+ "vte",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4715,6 +4727,7 @@ version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
+ "osc508",
  "portable-pty",
 ]
 

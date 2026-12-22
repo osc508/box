@@ -41,6 +41,8 @@ struct Listener {
     ui_events: Arc<Mutex<Vec<UiEvent>>>,
     size: Arc<Mutex<Size>>,
     color_requests: Arc<Mutex<Vec<ColorRequest>>>,
+    /// OSC 508's modes, which alacritty doesn't know.
+    semantic_modes: osc508::inband::Modes,
 }
 
 /// An OSC 4/10/11/12 colour query: the colour index and how to format
@@ -50,7 +52,7 @@ type ColorRequest = (usize, Arc<dyn Fn(Rgb) -> String + Send + Sync>);
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
         let reply = match event {
-            Event::PtyWrite(s) => s,
+            Event::PtyWrite(s) => self.semantic_report(&s).unwrap_or(s),
             // Answered after parsing, when the colours can be read (the
             // listener runs while the terminal is locked).
             Event::ColorRequest(index, format) => {
@@ -89,6 +91,15 @@ impl EventListener for Listener {
             _ => return,
         };
         let _ = self.writer.send(reply.into_bytes());
+    }
+}
+
+impl Listener {
+    /// The right answer to a query for one of OSC 508's modes, given
+    /// alacritty's, which is always "not recognised".
+    fn semantic_report(&self, reply: &str) -> Option<String> {
+        let mode = reply.strip_prefix("\x1b[?")?.strip_suffix(";0$y")?;
+        self.semantic_modes.report(mode.parse().ok()?)
     }
 }
 
@@ -244,6 +255,8 @@ pub struct Terminal {
     woken: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     ui_events: Arc<Mutex<Vec<UiEvent>>>,
+    /// The OSC 508 session of the program, if it has one.
+    semantics: Arc<Mutex<osc508::session::Session>>,
 }
 
 /// Called from the reader thread whenever the terminal has news for the
@@ -279,7 +292,10 @@ impl Terminal {
         let ui_events = Arc::new(Mutex::new(Vec::new()));
         let shared_size = Arc::new(Mutex::new(size));
         let color_requests: Arc<Mutex<Vec<ColorRequest>>> = Default::default();
+        let semantics: Arc<Mutex<osc508::session::Session>> = Default::default();
+        let mut semantic_reader = osc508::inband::Reader::default();
         let listener = Listener {
+            semantic_modes: semantic_reader.modes(),
             writer: writer.clone(),
             ui_events: ui_events.clone(),
             size: shared_size.clone(),
@@ -297,6 +313,7 @@ impl Terminal {
             let dirty = dirty.clone();
             let woken = woken.clone();
             let exited = exited.clone();
+            let semantics = semantics.clone();
             thread::spawn(move || {
                 let mut parser: Processor = Processor::new();
                 let mut buf = [0u8; 64 * 1024];
@@ -307,7 +324,13 @@ impl Terminal {
                             // A parser bug shouldn't kill the app. Treat it like
                             // the program exiting, so the client is replaced.
                             let parsed = catch_unwind(AssertUnwindSafe(|| {
-                                parser.advance(&mut *lock(&term), &buf[..n]);
+                                semantic_reader.read(
+                                    &buf[..n],
+                                    &semantics,
+                                    Instant::now(),
+                                    |bytes| parser.advance(&mut *lock(&term), bytes),
+                                    |reply| drop(replies.send(reply)),
+                                );
                             }));
                             if parsed.is_err() {
                                 break;
@@ -323,6 +346,7 @@ impl Terminal {
                     }
                 }
                 let _ = child.wait();
+                lock(&semantics).end();
                 exited.store(true, Ordering::Release);
                 dirty.store(true, Ordering::Release);
                 wake();
@@ -340,6 +364,7 @@ impl Terminal {
             woken,
             exited,
             ui_events,
+            semantics,
         })
     }
 
@@ -351,6 +376,7 @@ impl Terminal {
     /// it had just started, then have the program redraw everything.
     pub fn reset(&self) {
         lock(&self.term).reset_state();
+        lock(&self.semantics).end();
         self.dirty.store(true, Ordering::Release);
         let size = *lock(&self.size);
         self.force_redraw.store(true, Ordering::Release);
@@ -383,6 +409,46 @@ impl Terminal {
     /// Let the next output wake the UI again. Call before handling a wake.
     pub fn rearm_wake(&self) {
         self.woken.store(false, Ordering::Release);
+    }
+
+    /// The tree the program has sent with OSC 508, if any, and which
+    /// actions it takes.
+    pub fn semantic_tree(&self) -> Option<(Arc<osc508::tree::Tree>, osc508::session::Accepts)> {
+        let session = lock(&self.semantics);
+        Some((session.tree()?, session.accepts()))
+    }
+
+    /// Say whether any consumer wants the program's tree.
+    pub fn set_semantics_wanted(&self, wanted: bool) {
+        self.with_semantics(|s| s.set_wanted(wanted, Instant::now()));
+    }
+
+    /// Ask again for a tree that's overdue. Call every second or so.
+    pub fn poll_semantics(&self) {
+        self.with_semantics(|s| s.poll(Instant::now()));
+    }
+
+    /// Ask the program to act on one of its nodes.
+    pub fn semantic_action(&self, node: u32, request: osc508::session::Request) -> bool {
+        self.with_semantics(|s| s.act(node, request))
+    }
+
+    pub fn take_semantic_announcements(&self) -> Vec<osc508::session::Announcement> {
+        lock(&self.semantics).take_announcements()
+    }
+
+    /// What the program's session has done, without any tree content.
+    pub fn take_semantic_log(&self) -> Vec<String> {
+        lock(&self.semantics).take_log()
+    }
+
+    fn with_semantics<T>(&self, change: impl FnOnce(&mut osc508::session::Session) -> T) -> T {
+        let mut session = lock(&self.semantics);
+        let result = change(&mut session);
+        for reply in session.take_replies() {
+            self.write(&reply.to_bytes());
+        }
+        result
     }
 
     pub fn take_dirty(&self) -> bool {
@@ -746,6 +812,7 @@ mod tests {
                 ui_events: Default::default(),
                 size: Arc::new(Mutex::new(size)),
                 color_requests: Default::default(),
+                semantic_modes: Default::default(),
             };
         // The same formatting alacritty uses for CSI 14 t.
         listener.send_event(Event::TextAreaSizeRequest(Arc::new(|ws: WindowSize| {
@@ -825,6 +892,33 @@ mod tests {
     fn title_and_bell_reach_the_ui() {
         let term = run(r"printf '\033]2;hello\007\007'");
         assert_eq!(term.take_ui_events(), vec![UiEvent::Title(Some("hello".into())), UiEvent::Bell]);
+    }
+
+    #[test]
+    fn osc508_detection_tree_and_action() {
+        // Detect, enable, send a tree, then show every byte that came back.
+        let tree = r#"{"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":[{"id":1,"role":"button","label":"Go","actions":["click"]}]}"#;
+        let script = format!(
+            "stty raw -echo; printf '\\033[?2508$p\\033[c\\033[?2508h\\033[?2509h\\033]508;t=update:f=1;{}\\033\\\\'; \
+             dd bs=1 count=66 2>/dev/null | tr '\\033' E; sleep 5",
+            osc508::inband::encode(tree.as_bytes())
+        );
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.args(["-c", &script]);
+        let term = Terminal::spawn(cmd, 100, 24).unwrap();
+        let wait = |what: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !what() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait(&|| term.semantic_tree().is_some());
+        assert_eq!(term.semantic_tree().unwrap().0.nodes[&1].label.as_deref(), Some("Go"));
+        term.set_semantics_wanted(true);
+        assert!(term.semantic_action(1, osc508::session::Request::Standard("click")));
+        let expected = "E[?2508;2$yE[?6cE[?508;1;1;4;1024;10000;7yE[?508;2yE[?508;4;0;1;1y";
+        wait(&|| screen_text(&term).contains(expected));
+        assert!(screen_text(&term).contains(expected), "{}", screen_text(&term));
     }
 
     fn cell(term: &Terminal, row: usize, col: usize) -> Cell {
