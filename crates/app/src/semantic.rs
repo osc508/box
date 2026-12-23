@@ -75,12 +75,15 @@ impl Program {
         self.tree.presentation == Presentation::Replace
     }
 
+    /// A node that gets another role is a different control (§7.2), so it's a
+    /// new node to AccessKit too. AccessKit doesn't tell the platform about a
+    /// changed role, and the focus would seem to stay where it was.
     fn node_id(&self, id: u32) -> NodeId {
-        NodeId(hash((self.key, id)))
+        NodeId(hash((self.key, id, self.tree.nodes.get(&id).map(|n| n.role.as_str()))))
     }
 
     fn line_id(&self, id: u32, line: usize) -> NodeId {
-        NodeId(hash((self.key, id, "line", line)))
+        NodeId(hash((self.node_id(id).0, "line", line)))
     }
 
     /// The platform actions a node gets. Standard ones the program lists
@@ -913,6 +916,55 @@ mod tests {
         assert_eq!(said(&on("dialog", named, 2), &on("dialog", named, 5)).as_deref(), Some("Really, dialog"));
         let by = r#""labelled_by":[2],"described_by":[4]"#;
         assert_eq!(said(&on("alertdialog", by, 2), &on("alertdialog", by, 5)).as_deref(), Some("Delete, Three files, dialog"));
+    }
+
+    #[test]
+    fn a_node_with_another_role_is_a_new_one() {
+        let with = |role: &str, label: &str| {
+            let mut p = program(
+                &format!(
+                    r#"[{{"id":1,"role":"group","children":[2]}},
+                    {{"id":2,"role":"{role}","label":"{label}","value":"a"}}]"#
+                ),
+                BOTH,
+            );
+            let mut tree = (*p.tree).clone();
+            tree.focus = 2;
+            p.tree = Arc::new(tree);
+            p
+        };
+        let update = |p: &Program| {
+            let mut top = accesskit::Node::new(Role::Window);
+            top.set_children([p.node_id(1)]);
+            let mut nodes = p.build(None);
+            nodes.push((NodeId(0), top));
+            accesskit::TreeUpdate {
+                nodes,
+                tree: Some(accesskit::Tree::new(NodeId(0))),
+                tree_id: accesskit::TreeId::ROOT,
+                focus: p.node_id(2),
+            }
+        };
+        struct Changes(Vec<(Option<Role>, Option<Role>)>);
+        impl accesskit_consumer::TreeChangeHandler for Changes {
+            fn node_added(&mut self, _: &accesskit_consumer::Node) {}
+            fn node_updated(&mut self, _: &accesskit_consumer::Node, _: &accesskit_consumer::Node) {}
+            fn focus_moved(&mut self, old: Option<&accesskit_consumer::Node>, new: Option<&accesskit_consumer::Node>) {
+                self.0.push((old.map(|n| n.role()), new.map(|n| n.role())));
+            }
+            fn node_removed(&mut self, _: &accesskit_consumer::Node) {}
+        }
+        let mut tree = accesskit_consumer::Tree::new(update(&with("option", "Dune")), true);
+        let mut moved = Changes(vec![]);
+        tree.update_and_process_changes(update(&with("option", "Elder")), &mut moved);
+        assert_eq!(moved.0, [], "a new label keeps the node");
+        tree.update_and_process_changes(update(&with("button", "Elder")), &mut moved);
+        assert_eq!(moved.0, [(Some(Role::ListBoxOption), Some(Role::Button))]);
+        // Its lines are new along with it.
+        tree.update_and_process_changes(update(&with("textbox", "Elder")), &mut moved);
+        tree.update_and_process_changes(update(&with("searchbox", "Elder")), &mut moved);
+        assert_eq!(moved.0.last(), Some(&(Some(Role::TextInput), Some(Role::SearchInput))));
+        assert_ne!(with("textbox", "").line_id(2, 0), with("searchbox", "").line_id(2, 0));
     }
 
     #[test]
