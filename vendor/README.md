@@ -79,3 +79,12 @@ terminal:
    rather than directly under the element.
 2. `set_active_descendant` reports a synthetic node as focused in place of
    the element, so VoiceOver follows the program's own focus.
+
+## accesskit_macos (osc508 branch only)
+
+accesskit_macos 0.26.3 from crates.io, with one change in `src/node.rs`: a
+list option that can be checked is a checkbox rather than static text, so
+VoiceOver says "Basil, unchecked, checkbox" instead of just "Basil".
+Giving the node the checkbox role in Box would do that too, but AccessKit
+doesn't count checkboxes as list items, so the list would lose its
+selection. Not reported upstream yet.

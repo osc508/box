@@ -41,6 +41,8 @@ pub struct Program {
     key: u64,
     /// The live regions not to announce. See `Settled`.
     settled: HashSet<u32>,
+    /// What live regions said before, if it's too early for something new.
+    held: HashMap<u32, Option<String>>,
 }
 
 /// Where cells are drawn, in device pixels: the pane's top left corner and
@@ -69,7 +71,7 @@ pub enum Target {
 impl Program {
     pub fn in_band(term: &Arc<Terminal>) -> Option<Self> {
         let (tree, accepts) = term.semantic_tree()?;
-        Some(Self { terminal: Some(term.clone()), tree, accepts, key: hash(Arc::as_ptr(term) as usize), settled: HashSet::new() })
+        Some(Self { terminal: Some(term.clone()), tree, accepts, key: hash(Arc::as_ptr(term) as usize), settled: HashSet::new(), held: HashMap::new() })
     }
 
     /// Whether the tree stands in for the terminal's text.
@@ -245,6 +247,9 @@ impl Program {
         // the value alone.
         if value.is_none() && (wire.role == "text" || live != Live::Off) {
             value = label.take();
+        }
+        if let Some(before) = self.held.get(&wire.id) {
+            value = before.clone();
         }
         if wire.id == self.tree.root {
             // Says whose interface this is (§11.1, §12.2).
@@ -617,30 +622,67 @@ fn live_text(node: &Node) -> Option<&str> {
     node.value.as_deref().or(node.label.as_deref()).filter(|_| node.liveness() != Live::Off)
 }
 
-/// The live regions that say what they said when their program came on
-/// screen. Only changes since are news (§7.4). AccessKit would announce them
-/// all, right as the focus moves in, and the focus wouldn't be read.
+/// Whether the focused node was checked or unchecked from one tree to the next.
+fn ticked(old: &Tree, new: &Tree) -> bool {
+    let focus = |t: &Tree| t.nodes.get(&t.focus).map(|n| (n.id, n.role.clone(), n.checked));
+    focus(old).zip(focus(new)).is_some_and(|(a, b)| (a.0, &a.1) == (b.0, &b.1) && a.2 != b.2)
+}
+
+/// Which live regions AccessKit shouldn't announce, or not yet.
+///
+/// Those that say what they said when their program came on screen: only
+/// changes since are news (§7.4). AccessKit would announce them all, right as
+/// the focus moves in, and the focus wouldn't be read.
+///
+/// And for a moment, those that change as the user ticks an item, which often
+/// changes a count too. VoiceOver doesn't say "checked" if the count is
+/// announced right away.
 #[derive(Default)]
 pub struct Settled {
     program: Option<u64>,
+    tree: Option<Arc<Tree>>,
     said: HashMap<u32, String>,
+    held: HashMap<u32, Option<String>>,
+    held_at: Option<Instant>,
 }
 
 impl Settled {
-    /// Call with each tree that's shown, before grafting it.
-    pub fn update(&mut self, program: Option<&mut Program>) {
+    const HOLD: Duration = Duration::from_millis(150);
+
+    /// Call with each tree that's shown, before grafting it. Returns how long
+    /// to wait before showing it again, if something is held back.
+    pub fn update(&mut self, program: Option<&mut Program>, now: Instant) -> Option<Duration> {
         let Some(program) = program else {
             *self = Self::default();
-            return;
+            return None;
         };
         let nodes = &program.tree.nodes;
-        if self.program == Some(program.key) {
-            self.said.retain(|id, said| nodes.get(id).and_then(|n| live_text(n)) == Some(said));
-        } else {
-            self.program = Some(program.key);
+        if self.program != Some(program.key) {
+            *self = Self { program: Some(program.key), ..Self::default() };
             self.said = nodes.values().filter_map(|n| Some((n.id, live_text(n)?.to_string()))).collect();
         }
+        if self.held_at.is_some_and(|at| now >= at + Self::HOLD) {
+            self.held.clear();
+            self.held_at = None;
+        }
+        let mut wait = None;
+        if let Some(old) = self.tree.replace(program.tree.clone()).filter(|old| ticked(old, &program.tree)) {
+            for node in nodes.values().filter(|n| n.liveness() == Live::Polite) {
+                let before = old.nodes.get(&node.id).and_then(|n| live_text(n));
+                if before != live_text(node) {
+                    self.held.entry(node.id).or_insert(before.map(str::to_string));
+                }
+            }
+            if !self.held.is_empty() {
+                self.held_at = Some(now);
+                wait = Some(Self::HOLD);
+            }
+        }
+        let held = &self.held;
+        self.said.retain(|id, said| held.contains_key(id) || nodes.get(id).and_then(|n| live_text(n)) == Some(said));
         program.settled = self.said.keys().copied().collect();
+        program.held = self.held.clone();
+        wait
     }
 }
 
@@ -738,7 +780,7 @@ mod tests {
     fn program(nodes: &str, accepts: Accepts) -> Program {
         let json = format!(r#"{{"full":true,"seq":1,"root":1,"focus":2,"name":"atuin","region":{{"rows":3}},"nodes":{nodes}}}"#);
         let tree = Tree::apply(None, osc508::tree::Update::parse(json.as_bytes()).unwrap()).unwrap();
-        Program { terminal: None, tree: Arc::new(tree), accepts, key: 1, settled: HashSet::new() }
+        Program { terminal: None, tree: Arc::new(tree), accepts, key: 1, settled: HashSet::new(), held: HashMap::new() }
     }
 
     fn built(p: &Program, id: u32) -> accesskit::Node {
@@ -1103,7 +1145,7 @@ mod tests {
                 &format!(r#"[{{"id":1,"role":"group","children":[2,3]}},{{"id":2,"role":"button"}},{{"id":3,"role":"status","label":"{text}"}}]"#),
                 BOTH,
             );
-            settled.update(Some(&mut p));
+            settled.update(Some(&mut p), Instant::now());
             built(&p, 3).live()
         };
         let mut settled = Settled::default();
@@ -1111,8 +1153,39 @@ mod tests {
         assert_eq!(live(&mut settled, "5 results"), None);
         assert_eq!(live(&mut settled, "4 results"), Some(accesskit::Live::Polite));
         assert_eq!(live(&mut settled, "5 results"), Some(accesskit::Live::Polite), "going back is news too");
-        settled.update(None);
+        settled.update(None, Instant::now());
         assert_eq!(live(&mut settled, "5 results"), None);
+    }
+
+    #[test]
+    fn counts_wait_for_a_ticked_item() {
+        let mut settled = Settled::default();
+        let start = Instant::now();
+        let mut show = |ms: u64, basil: bool, count: &str| {
+            let mut p = program(
+                &format!(
+                    r#"[{{"id":1,"role":"listbox","children":[2,3]}},{{"id":2,"role":"option","label":"Basil","checked":{basil}}},
+                        {{"id":3,"role":"status","label":"{count}"}}]"#
+                ),
+                BOTH,
+            );
+            let wait = settled.update(Some(&mut p), start + Duration::from_millis(ms));
+            let node = built(&p, 3);
+            (wait.is_some(), node.value().unwrap().to_string(), node.live().is_some())
+        };
+        let is = |wait, text: &str, live| (wait, text.to_string(), live);
+        assert_eq!(show(0, false, "0 packed"), is(false, "0 packed", false));
+        // The old text stays silent for as long as it's there.
+        assert_eq!(show(10, true, "1 packed"), is(true, "0 packed", false));
+        assert_eq!(show(100, true, "1 packed"), is(false, "0 packed", false));
+        assert_eq!(show(160, true, "1 packed"), is(false, "1 packed", true));
+        // By itself a count doesn't wait.
+        assert_eq!(show(170, true, "one packed"), is(false, "one packed", true));
+        // Unticking and ticking again quickly only says the last one.
+        assert_eq!(show(200, false, "0 packed"), is(true, "one packed", true));
+        assert_eq!(show(300, true, "1 packed"), is(true, "one packed", true));
+        assert_eq!(show(400, true, "1 packed"), is(false, "one packed", true));
+        assert_eq!(show(450, true, "1 packed"), is(false, "1 packed", true));
     }
 
     #[test]

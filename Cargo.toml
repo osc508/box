@@ -9,3 +9,5 @@ gpui_platform_macos = { path = "vendor/gpui_platform_macos" }
 # Lets a synthetic subtree nest and take the active descendant. See
 # vendor/README.md.
 gpui = { path = "vendor/gpui" }
+# Says whether list options are checked. See vendor/README.md.
+accesskit_macos = { path = "vendor/accesskit_macos" }

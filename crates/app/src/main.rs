@@ -4653,7 +4653,13 @@ impl Workspace {
             self.reserved_y = px(0.0);
         }
         let mut program = self.focused_program();
-        self.settled.update(program.as_mut());
+        if let Some(wait) = self.settled.update(program.as_mut(), Instant::now()) {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
         match self.active_terminal() {
             Some(term) => div()
                 .id("terminal")
