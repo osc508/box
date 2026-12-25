@@ -582,6 +582,8 @@ struct Workspace {
     program_announcement: (String, bool),
     /// The tree last on screen, to tell when its current item changes.
     program_tree: Option<Arc<osc508::tree::Tree>>,
+    /// Its live regions that have nothing new to say.
+    settled: semantic::Settled,
     /// Waiting to say which dialog the program's focus moved into.
     dialog_task: Option<gpui::Task<()>>,
     /// The names of the nodes the user is at in the program on screen.
@@ -1107,6 +1109,7 @@ impl Workspace {
             announce_via: announce::Via::from_env(),
             program_announcement: Default::default(),
             program_tree: None,
+            settled: Default::default(),
             dialog_task: None,
             renames: Default::default(),
             live_output: String::new(),
@@ -4649,6 +4652,8 @@ impl Workspace {
         } else if !chrome {
             self.reserved_y = px(0.0);
         }
+        let mut program = self.focused_program();
+        self.settled.update(program.as_mut());
         match self.active_terminal() {
             Some(term) => div()
                 .id("terminal")
@@ -4660,7 +4665,7 @@ impl Workspace {
                     let value = self.live_output.clone();
                     let cursor_line = self.cursor_line.clone();
                     let (said, assertive) = self.program_announcement.clone();
-                    let program = self.focused_program().map(|p| {
+                    let program = program.map(|p| {
                         let cells = self.program_cells(window.scale_factor());
                         (p, cells)
                     });
@@ -4670,11 +4675,13 @@ impl Workspace {
                         node.set_value(said);
                         node.set_live(if assertive { accesskit::Live::Assertive } else { accesskit::Live::Polite });
                         builder.push_child(id, node);
+                        let mut is_container = false;
                         if let Some((program, cells)) = program {
                             program.graft(builder, cells);
                             if program.replaces_cells() {
                                 return;
                             }
+                            is_container = program.is_container();
                         }
                         let id = builder.synthetic_node_id("output");
                         let mut node = accesskit::Node::new(accesskit::Role::Label);
@@ -4684,7 +4691,7 @@ impl Workspace {
                         // With a text run the terminal is a text area to
                         // VoiceOver, which echoes typing as the line and
                         // caret change.
-                        if let Some((text, caret)) = cursor_line {
+                        if let Some((text, caret)) = cursor_line.filter(|_| !is_container) {
                             let id = builder.synthetic_node_id("cursor-line");
                             let mut run = accesskit::Node::new(accesskit::Role::TextRun);
                             run.set_character_lengths(text.chars().map(|c| c.len_utf8() as u8).collect::<Vec<_>>());

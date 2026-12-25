@@ -13,7 +13,7 @@
 //! item (§7.10). AccessKit would move the focus to that item, so Box
 //! announces it instead.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -39,6 +39,8 @@ pub struct Program {
     accepts: Accepts,
     /// Keeps node ids apart from other surfaces'.
     key: u64,
+    /// The live regions not to announce. See `Settled`.
+    settled: HashSet<u32>,
 }
 
 /// Where cells are drawn, in device pixels: the pane's top left corner and
@@ -67,12 +69,21 @@ pub enum Target {
 impl Program {
     pub fn in_band(term: &Arc<Terminal>) -> Option<Self> {
         let (tree, accepts) = term.semantic_tree()?;
-        Some(Self { terminal: Some(term.clone()), tree, accepts, key: hash(Arc::as_ptr(term) as usize) })
+        Some(Self { terminal: Some(term.clone()), tree, accepts, key: hash(Arc::as_ptr(term) as usize), settled: HashSet::new() })
     }
 
     /// Whether the tree stands in for the terminal's text.
     pub fn replaces_cells(&self) -> bool {
         self.tree.presentation == Presentation::Replace
+    }
+
+    /// Whether the terminal is only what's around the program's interface,
+    /// not text of its own. VoiceOver stays in a text area when the focus
+    /// moves to something new inside it. And to AccessKit, the text of a text
+    /// area is that of every field in it: when one of several is empty,
+    /// AccessKit looks for the start of its line forever, and Box hangs.
+    pub fn is_container(&self) -> bool {
+        self.replaces_cells() || self.tree.nodes.values().any(|n| has_lines(n))
     }
 
     /// A node that gets another role is a different control (§7.2), so it's a
@@ -168,12 +179,16 @@ impl Program {
                 builder.push_descendant(id, node);
             }
         }
+        if self.is_container() {
+            builder.parent_node().set_role(Role::Group);
+        }
         builder.set_active_descendant(self.node_id(self.tree.shown_focus(&self.tree.shown())));
     }
 
     fn build(&self, cells: Option<Cells>) -> Vec<(NodeId, accesskit::Node)> {
         let mut built = vec![];
         let shown = self.tree.shown();
+        let inner = self.inside_text();
         for wire in self.tree.nodes.values() {
             let mut node = self.translate(wire, cells);
             // One that's hidden is ignored, and so is any but the focus's own
@@ -182,7 +197,7 @@ impl Program {
                 node.set_active_descendant(self.node_id(active));
             }
             let mut children: Vec<_> = wire.children.iter().map(|c| self.node_id(*c)).collect();
-            if let Some(value) = wire.value.as_deref().filter(|_| is_text_field(wire)) {
+            if let Some(value) = wire.value.as_deref().filter(|_| has_lines(wire) && !inner.contains(&wire.id)) {
                 let lines = lines(value);
                 for (i, line) in lines.iter().enumerate() {
                     let mut run = accesskit::Node::new(Role::TextRun);
@@ -203,6 +218,22 @@ impl Program {
             built.push((self.node_id(wire.id), node));
         }
         built
+    }
+
+    /// The nodes inside one that AccessKit reads as text, such as the fields
+    /// of a form in a document. They only get a value, not lines, because
+    /// AccessKit would take the lines for the outer one's. See
+    /// `is_container`.
+    fn inside_text(&self) -> HashSet<u32> {
+        let mut inside = HashSet::new();
+        let holds = |n: &&Arc<Node>| is_text_field(n) || matches!(n.role.as_str(), "text" | "terminal");
+        let mut todo: Vec<_> = self.tree.nodes.values().filter(holds).flat_map(|n| &n.children).collect();
+        while let Some(id) = todo.pop() {
+            if inside.insert(*id) {
+                todo.extend(self.tree.nodes.get(id).into_iter().flat_map(|n| &n.children));
+            }
+        }
+        inside
     }
 
     fn translate(&self, wire: &Node, cells: Option<Cells>) -> accesskit::Node {
@@ -304,6 +335,7 @@ impl Program {
             }
         }
         match live {
+            _ if self.settled.contains(&wire.id) => {}
             Live::Off => {}
             Live::Polite => node.set_live(accesskit::Live::Polite),
             Live::Assertive => node.set_live(accesskit::Live::Assertive),
@@ -575,6 +607,43 @@ fn is_text_field(node: &Node) -> bool {
     matches!(node.role.as_str(), "textbox" | "searchbox" | "combobox" | "document")
 }
 
+/// Whether the node gets its text as lines AccessKit can move through.
+fn has_lines(node: &Node) -> bool {
+    is_text_field(node) && node.value.is_some()
+}
+
+/// What a live region says.
+fn live_text(node: &Node) -> Option<&str> {
+    node.value.as_deref().or(node.label.as_deref()).filter(|_| node.liveness() != Live::Off)
+}
+
+/// The live regions that say what they said when their program came on
+/// screen. Only changes since are news (§7.4). AccessKit would announce them
+/// all, right as the focus moves in, and the focus wouldn't be read.
+#[derive(Default)]
+pub struct Settled {
+    program: Option<u64>,
+    said: HashMap<u32, String>,
+}
+
+impl Settled {
+    /// Call with each tree that's shown, before grafting it.
+    pub fn update(&mut self, program: Option<&mut Program>) {
+        let Some(program) = program else {
+            *self = Self::default();
+            return;
+        };
+        let nodes = &program.tree.nodes;
+        if self.program == Some(program.key) {
+            self.said.retain(|id, said| nodes.get(id).and_then(|n| live_text(n)) == Some(said));
+        } else {
+            self.program = Some(program.key);
+            self.said = nodes.values().filter_map(|n| Some((n.id, live_text(n)?.to_string()))).collect();
+        }
+        program.settled = self.said.keys().copied().collect();
+    }
+}
+
 /// `text` line by line, each with its newline. Always at least one.
 fn lines(text: &str) -> Vec<&str> {
     let mut lines: Vec<_> = text.split_inclusive('\n').collect();
@@ -669,7 +738,7 @@ mod tests {
     fn program(nodes: &str, accepts: Accepts) -> Program {
         let json = format!(r#"{{"full":true,"seq":1,"root":1,"focus":2,"name":"atuin","region":{{"rows":3}},"nodes":{nodes}}}"#);
         let tree = Tree::apply(None, osc508::tree::Update::parse(json.as_bytes()).unwrap()).unwrap();
-        Program { terminal: None, tree: Arc::new(tree), accepts, key: 1 }
+        Program { terminal: None, tree: Arc::new(tree), accepts, key: 1, settled: HashSet::new() }
     }
 
     fn built(p: &Program, id: u32) -> accesskit::Node {
@@ -985,6 +1054,65 @@ mod tests {
         let focus = tree.state().focus().unwrap();
         assert_eq!((focus.role(), focus.value().as_deref()), (Role::MultilineTextInput, Some("añb\ncd")));
         assert!(focus.supports_text_ranges());
+    }
+
+    /// AccessKit never finds the start of a line after an empty field when
+    /// both are the text of the same node.
+    #[test]
+    fn nothing_has_the_text_of_two_fields() {
+        let p = program(
+            r#"[{"id":1,"role":"group","children":[2,3,4,5]},{"id":2,"role":"textbox","value":"GET"},{"id":3,"role":"textbox","value":""},
+                {"id":4,"role":"combobox","value":"JSON"},{"id":5,"role":"document","value":"Form","children":[6]},
+                {"id":6,"role":"group","children":[7,8]},{"id":7,"role":"textbox","value":""},{"id":8,"role":"textbox","value":"b"}]"#,
+            BOTH,
+        );
+        assert!(p.is_container());
+        let window = NodeId(0);
+        let mut top = accesskit::Node::new(Role::Group);
+        top.set_children([p.node_id(1)]);
+        let mut nodes = p.build(None);
+        nodes.push((window, top));
+        let update = accesskit::TreeUpdate {
+            nodes,
+            tree: Some(accesskit::Tree::new(window)),
+            tree_id: accesskit::TreeId::ROOT,
+            focus: p.node_id(2),
+        };
+        let tree = accesskit_consumer::Tree::new(update, true);
+        let text = |id| {
+            let id = p.node_id(id);
+            let node = tree.state().root().children().next().unwrap();
+            let mut todo = vec![node];
+            while let Some(n) = todo.pop() {
+                if n.locate().0 == id {
+                    return n.supports_text_ranges().then(|| n.document_range().text());
+                }
+                todo.extend(n.children());
+            }
+            panic!("not in the tree");
+        };
+        assert_eq!([1, 2, 3, 4, 5].map(text), [None, Some("GET".into()), Some("".into()), Some("JSON".into()), Some("Form".into())]);
+        assert_eq!([7, 8].map(text), [None, None]);
+        assert_eq!(built(&p, 8).value(), Some("b"));
+    }
+
+    #[test]
+    fn only_changes_since_a_program_appeared_are_announced() {
+        let live = |settled: &mut Settled, text: &str| {
+            let mut p = program(
+                &format!(r#"[{{"id":1,"role":"group","children":[2,3]}},{{"id":2,"role":"button"}},{{"id":3,"role":"status","label":"{text}"}}]"#),
+                BOTH,
+            );
+            settled.update(Some(&mut p));
+            built(&p, 3).live()
+        };
+        let mut settled = Settled::default();
+        assert_eq!(live(&mut settled, "5 results"), None);
+        assert_eq!(live(&mut settled, "5 results"), None);
+        assert_eq!(live(&mut settled, "4 results"), Some(accesskit::Live::Polite));
+        assert_eq!(live(&mut settled, "5 results"), Some(accesskit::Live::Polite), "going back is news too");
+        settled.update(None);
+        assert_eq!(live(&mut settled, "5 results"), None);
     }
 
     #[test]

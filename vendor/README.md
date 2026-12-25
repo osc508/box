@@ -2,7 +2,7 @@
 
 ## gpui_platform_macos
 
-gpui_platform_macos 0.3.0 from crates.io, with two changes in
+gpui_platform_macos 0.3.0 from crates.io, with three changes in
 `src/window.rs` that VoiceOver needs:
 
 1. `a11y_init` tells the new AccessKit adapter whether the window is
@@ -18,8 +18,13 @@ gpui_platform_macos 0.3.0 from crates.io, with two changes in
    the focused element, so VoiceOver doesn't follow focus into the
    terminal, the palette or the find bar.
 
+3. `a11y_tree_update` posts a layout change when the focus moves to a node
+   that wasn't in the tree before, ahead of AccessKit's own events. This is
+   for VoiceOver, which didn't read the focus when a program's interface
+   appeared. AccessKit never posts one.
+
 Drop this and the `[patch.crates-io]` entry in `Cargo.toml` once gpui
-ships fixes for both.
+ships fixes for all three.
 
 ### Upstream status
 
