@@ -45,6 +45,41 @@ pub struct Program {
     held: HashMap<u32, Option<String>>,
 }
 
+/// Keeps a program's last tree for a moment after it's gone. Programs take
+/// their tree away before they clear the screen, and VoiceOver would read
+/// what they had drawn.
+#[derive(Default)]
+pub struct Lingering {
+    last: Option<(String, Program)>,
+    ended: Option<Instant>,
+    /// Whether someone waits for it to go.
+    waiting: bool,
+}
+
+impl Lingering {
+    const TIME: Duration = Duration::from_millis(300);
+
+    /// The program to show in a session, given the one it has now.
+    pub fn keep(&mut self, session: &str, program: Option<Program>, now: Instant) -> Option<Program> {
+        if let Some(program) = program {
+            *self = Self { last: Some((session.to_string(), program.clone())), ..Default::default() };
+            return Some(program);
+        }
+        let ended = *self.ended.get_or_insert(now);
+        if now.saturating_duration_since(ended) >= Self::TIME || self.last.as_ref().is_some_and(|(s, _)| s != session) {
+            self.last = None;
+        }
+        self.last.as_ref().map(|(_, program)| program.clone())
+    }
+
+    /// How long until a tree that's gone is no longer shown, once for each.
+    pub fn goes_in(&mut self, now: Instant) -> Option<Duration> {
+        let ended = self.ended.filter(|_| self.last.is_some() && !self.waiting)?;
+        self.waiting = true;
+        Some((ended + Self::TIME).saturating_duration_since(now) + Duration::from_millis(5))
+    }
+}
+
 /// Where cells are drawn, in device pixels: the pane's top left corner and
 /// a cell's size, with the pane's size and cursor row in cells.
 #[derive(Clone, Copy)]
@@ -259,17 +294,20 @@ impl Program {
                 _ => name.clone(),
             });
         }
+        let mut description = wire.description.clone().filter(|d| !d.is_empty());
+        if matches!(wire.role.as_str(), "menuitem" | "menuitemcheckbox" | "menuitemradio") && label.is_some() {
+            // VoiceOver takes a second to read the description of a menu item,
+            // which is often the key for it.
+            label = label.into_iter().chain(description.take()).reduce(|label, d| format!("{label}, {d}"));
+        }
         if let Some(v) = label {
             node.set_label(v);
         }
+        if let Some(v) = description {
+            node.set_description(v);
+        }
         if let Some(v) = value {
             node.set_value(v);
-        }
-        // AccessKit's macOS adapter doesn't pass on positions.
-        let position = wire.pos.zip(wire.size).map(|(pos, size)| format!("{pos} of {size}"));
-        let description: Vec<_> = wire.description.iter().cloned().chain(position).collect();
-        if !description.is_empty() {
-            node.set_description(description.join(", "));
         }
         if let Some(v) = &wire.placeholder {
             node.set_placeholder(v.clone());
@@ -440,8 +478,6 @@ fn texts_at_user(tree: &Tree) -> BTreeMap<u32, Text> {
     let mut found = BTreeMap::new();
     for path in [Some(focus), item].into_iter().flatten() {
         let Some(node) = path.first().filter(|_| path.iter().all(|n| n.liveness() == Live::Off)) else { continue };
-        let position = node.pos.zip(node.size).map(|(pos, size)| format!("{pos} of {size}"));
-        let help = node.description.iter().cloned().chain(position).collect::<Vec<_>>().join(", ");
         let has_value = !is_editable(node) && !node.protected && node.num.is_none();
         found.insert(
             node.id,
@@ -449,7 +485,7 @@ fn texts_at_user(tree: &Tree) -> BTreeMap<u32, Text> {
                 role: node.role.clone(),
                 name: name(tree, node),
                 value: node.value.clone().filter(|_| has_value),
-                help: (!help.is_empty()).then_some(help),
+                help: help(node),
             },
         );
     }
@@ -563,7 +599,7 @@ fn is_dialog(node: &Node) -> bool {
 /// The dialog that the focus moved into, if it did (§11.2). Nothing says so by
 /// itself, only that the focus is on one of its buttons. If the dialog has the
 /// focus itself, that says it.
-pub fn entered_dialog(before: Option<&Tree>, after: &Tree) -> Option<u32> {
+fn entered_dialog(before: Option<&Tree>, after: &Tree) -> Option<u32> {
     let path = focus_path(after);
     let dialog = path.iter().position(|n| is_dialog(n)).filter(|i| *i > 0).map(|i| path[i])?;
     let was_in = before.is_some_and(|t| focus_path(t).iter().any(|n| n.id == dialog.id && n.role == dialog.role));
@@ -572,7 +608,7 @@ pub fn entered_dialog(before: Option<&Tree>, after: &Tree) -> Option<u32> {
 
 /// What to say about a dialog the focus moved into, if it's still in there.
 /// Browsers have VoiceOver say the same, in the same order.
-pub fn introduce_dialog(tree: &Tree, id: u32) -> Option<String> {
+fn introduce_dialog(tree: &Tree, id: u32) -> Option<String> {
     let dialog = focus_path(tree).into_iter().find(|n| is_dialog(n)).filter(|n| n.id == id)?;
     let mut said = vec![name(tree, dialog)];
     if dialog.role == "alertdialog" {
@@ -581,6 +617,91 @@ pub fn introduce_dialog(tree: &Tree, id: u32) -> Option<String> {
     said.push("dialog".into());
     said.retain(|s| !s.is_empty());
     Some(said.join(", "))
+}
+
+/// Whether users think of it as a part of the interface that they can be in, so
+/// that its name helps when they get there.
+fn is_place(node: &Node) -> bool {
+    matches!(
+        node.role.as_str(),
+        "region" | "group" | "listbox" | "list" | "tree" | "table" | "grid" | "menu" | "toolbar" | "radiogroup"
+    )
+}
+
+/// Whether it's one of a list, which the focus goes through with the arrow keys.
+fn is_item(node: &Node) -> bool {
+    matches!(node.role.as_str(), "option" | "treeitem" | "row" | "menuitem" | "menuitemcheckbox" | "menuitemradio")
+}
+
+/// The innermost named part of the interface around the focus, such as a panel
+/// or a list, and its name. The whole interface doesn't count.
+fn place(tree: &Tree) -> Option<(u32, String)> {
+    focus_path(tree)
+        .into_iter()
+        .skip(1)
+        .filter(|n| n.id != tree.root && is_place(n))
+        .map(|n| (n.id, name(tree, n)))
+        .find(|(_, name)| !name.is_empty())
+}
+
+/// What to say once the platform has read the node that the focus moved to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Arrival {
+    focus: u32,
+    dialog: Option<u32>,
+    place: Option<u32>,
+    /// Whether to say the field's current item too.
+    item: bool,
+}
+
+/// Where the focus moved to, if there's something to say about it that the
+/// platform doesn't say by itself.
+pub fn arrival(before: Option<&Tree>, after: &Tree) -> Option<Arrival> {
+    let path = focus_path(after);
+    let focus = path.first()?;
+    let old = before.map(focus_path).unwrap_or_default();
+    let old_focus = old.first();
+    if is_dialog(focus) {
+        return None;
+    }
+    let moved = !old_focus.is_some_and(|n| n.id == focus.id && n.role == focus.role);
+    let dialog = entered_dialog(before, after).filter(|_| moved);
+    let old_place = before.and_then(place);
+    let place = place(after)
+        .filter(|(id, name)| moved && dialog.is_none() && old_place.as_ref().is_none_or(|(old, was)| old != id && was != name))
+        .map(|(id, _)| id);
+    // A search has its first result when it opens or soon after, and the focus
+    // is in the field. From an item, the focus goes back to the field when the
+    // user types, and then the item would talk over the echo.
+    let had_item = old_focus.is_some_and(|n| is_item(n) || before.is_some_and(|t| current_item(t, n).is_some()));
+    let item = !had_item && current_item(after, focus).is_some();
+    (dialog.is_some() || place.is_some() || item).then_some(Arrival { focus: focus.id, dialog, place, item })
+}
+
+/// What to say about where the focus moved to, if it's still there.
+pub fn introduce(tree: &Tree, arrival: Arrival) -> Option<String> {
+    let dialog = arrival.dialog.and_then(|id| introduce_dialog(tree, id));
+    let place = arrival.place.and_then(|id| place(tree).filter(|(now, _)| *now == id)).map(|(_, name)| name);
+    let item = focus_path(tree)
+        .first()
+        .filter(|n| arrival.item && n.id == arrival.focus)
+        .and_then(|n| current_item(tree, n))
+        .map(|item| [Some(name(tree, item)), item.value.clone(), help(item)].into_iter().flatten().collect::<Vec<_>>());
+    let said: Vec<String> = dialog.into_iter().chain(place).chain(item.into_iter().flatten()).filter(|s| !s.is_empty()).collect();
+    (!said.is_empty()).then(|| said.join(", "))
+}
+
+/// The item that's current while the user types in a text field.
+fn current_item<'a>(tree: &'a Tree, field: &Node) -> Option<&'a Node> {
+    let active = field.active.filter(|_| is_editable(field)).filter(|a| tree.shown().contains(a))?;
+    tree.nodes.get(&active).map(|n| &**n)
+}
+
+/// A node's description and position.
+fn help(node: &Node) -> Option<String> {
+    let position = node.pos.zip(node.size).map(|(pos, size)| format!("{pos} of {size}"));
+    let help = node.description.iter().cloned().chain(position).collect::<Vec<_>>().join(", ");
+    (!help.is_empty()).then_some(help)
 }
 
 fn name(tree: &Tree, node: &Node) -> String {
@@ -811,9 +932,21 @@ mod tests {
     }
 
     #[test]
-    fn positions_are_read_from_the_description() {
+    fn positions_are_passed_on_apart_from_the_description() {
         let node = built(&program(NODES, BOTH), 4);
-        assert_eq!((node.description(), node.position_in_set()), (Some("Runs it, 1 of 3"), Some(1)));
+        assert_eq!((node.description(), node.position_in_set(), node.size_of_set()), (Some("Runs it"), Some(1), Some(3)));
+    }
+
+    #[test]
+    fn menu_items_have_their_description_in_the_label() {
+        let menu = r#"[{"id":1,"role":"menu","label":"Keys","description":"All of them","children":[2,3]},
+            {"id":2,"role":"menuitem","label":"Copy","description":"Control C"},
+            {"id":3,"role":"menuitem","label":"Paste"}]"#;
+        let p = program(menu, BOTH);
+        let (root, copy, paste) = (built(&p, 1), built(&p, 2), built(&p, 3));
+        assert_eq!(root.description(), Some("All of them"));
+        assert_eq!((copy.label(), copy.description()), (Some("Copy, Control C"), None));
+        assert_eq!((paste.label(), paste.description()), (Some("Paste"), None));
     }
 
     #[test]
@@ -991,6 +1124,55 @@ mod tests {
             assert!(r.update(Some(&rows("dune", 2)), at(100), never).is_some(), "{role}");
             assert_eq!(r.say(Some(&rows("dune", 2)), at(250)).as_deref(), Some("dune, 2 of 2"), "{role}");
         }
+    }
+
+    #[test]
+    fn the_last_tree_stays_for_a_moment() {
+        let (now, ms) = (Instant::now(), Duration::from_millis);
+        let mut lingering = Lingering::default();
+        assert!(lingering.keep("a", None, now).is_none(), "there was none");
+        assert!(lingering.keep("a", Some(program(NODES, BOTH)), now).is_some());
+        assert_eq!(lingering.goes_in(now), None, "it's still there");
+        assert!(lingering.keep("a", None, now + ms(1000)).is_some());
+        assert_eq!(lingering.goes_in(now + ms(1100)), Some(ms(205)));
+        assert_eq!(lingering.goes_in(now + ms(1100)), None, "someone waits already");
+        assert!(lingering.keep("a", None, now + ms(1299)).is_some());
+        assert!(lingering.keep("a", None, now + ms(1300)).is_none());
+        assert!(lingering.keep("a", Some(program(NODES, BOTH)), now).is_some());
+        assert!(lingering.keep("b", None, now).is_none(), "it's another session's");
+    }
+
+    #[test]
+    fn panels_and_first_results_are_introduced() {
+        let on = |focus, active| {
+            let mut tree = (*program(
+                &format!(
+                    r#"[{{"id":1,"role":"group","label":"Program","children":[2,3,4]}},
+                    {{"id":2,"role":"listbox","label":"Files","children":[5,6]}},
+                    {{"id":3,"role":"listbox","label":"Results","children":[7,8]}},
+                    {{"id":4,"role":"combobox","label":"Search","value":"","active":{active}}},
+                    {{"id":5,"role":"option","label":"a"}},{{"id":6,"role":"option","label":"b"}},
+                    {{"id":7,"role":"option","label":"one","pos":1,"size":2}},
+                    {{"id":8,"role":"option","label":"two","pos":2,"size":2}}]"#
+                ),
+                BOTH,
+            )
+            .tree)
+                .clone();
+            tree.focus = focus;
+            tree
+        };
+        let said = |a: Option<&Tree>, b: &Tree| arrival(a, b).and_then(|to| introduce(b, to));
+        assert_eq!(said(None, &on(5, 7)).as_deref(), Some("Files"));
+        assert_eq!(said(Some(&on(5, 7)), &on(6, 7)), None, "it's in the same panel");
+        assert_eq!(said(Some(&on(6, 7)), &on(7, 7)).as_deref(), Some("Results"));
+        assert_eq!(said(Some(&on(6, 7)), &on(2, 7)), None, "the list says its name itself");
+        assert_eq!(said(None, &on(4, 7)).as_deref(), Some("one, 1 of 2"));
+        assert_eq!(said(Some(&on(4, 99)), &on(4, 7)).as_deref(), Some("one, 1 of 2"), "it came after the focus");
+        assert_eq!(said(Some(&on(4, 7)), &on(4, 8)), None, "the focus was there already");
+        assert_eq!(said(Some(&on(8, 8)), &on(4, 8)), None, "the user typed, which is echoed");
+        let to = arrival(None, &on(5, 7)).unwrap();
+        assert_eq!(introduce(&on(7, 7), to), None, "the focus has left again");
     }
 
     #[test]

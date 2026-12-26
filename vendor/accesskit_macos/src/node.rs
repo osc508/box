@@ -15,7 +15,7 @@ use accesskit::{
 };
 use accesskit_consumer::{FilterResult, Node, NodeId, Tree};
 use objc2::{
-    ClassType, DeclaredClass, declare_class, msg_send_id,
+    ClassType, DeclaredClass, ProtocolType, class, declare_class, extern_protocol, msg_send, msg_send_id,
     mutability::InteriorMutable,
     rc::Id,
     runtime::{AnyObject, Sel},
@@ -31,7 +31,21 @@ use std::rc::{Rc, Weak};
 
 use crate::{context::Context, filters::filter, util::*};
 
+#[link(name = "Accessibility", kind = "framework")]
+unsafe extern "C" {}
+
+extern_protocol!(
+    /// What an element says apart from its name, value and role.
+    pub(crate) unsafe trait AXCustomContentProvider: NSObjectProtocol {}
+
+    unsafe impl ProtocolType for dyn AXCustomContentProvider {}
+);
+
 const SCROLL_TO_VISIBLE_ACTION: &str = "AXScrollToVisible";
+
+fn is_menu_item(node: &Node) -> bool {
+    matches!(node.role(), Role::MenuItem | Role::MenuItemCheckBox | Role::MenuItemRadio)
+}
 
 fn ns_role(node: &Node) -> &'static NSAccessibilityRole {
     let role = node.role();
@@ -384,6 +398,29 @@ declare_class!(
         type Ivars = PlatformNodeIvars;
     }
 
+    unsafe impl NSObjectProtocol for PlatformNode {}
+
+    unsafe impl AXCustomContentProvider for PlatformNode {
+        #[method_id(accessibilityCustomContent)]
+        fn custom_content(&self) -> Id<NSArray<NSObject>> {
+            let description = self
+                .resolve(|node| NodeWrapper(node).description().filter(|d| !d.is_empty() && !is_menu_item(node)))
+                .flatten();
+            let content = description.map(|description| unsafe {
+                let value = NSString::from_str(&description);
+                let content: Id<NSObject> =
+                    msg_send_id![class!(AXCustomContent), customContentWithLabel: ns_string!(""), value: &*value];
+                let high: usize = 1; // AXCustomContentImportanceHigh
+                let _: () = msg_send![&content, setImportance: high];
+                content
+            });
+            NSArray::from_vec(content.into_iter().collect())
+        }
+
+        #[method(setAccessibilityCustomContent:)]
+        fn set_custom_content(&self, _content: &AnyObject) {}
+    }
+
     unsafe impl PlatformNode {
         #[method_id(accessibilityParent)]
         fn parent(&self) -> Option<Id<AnyObject>> {
@@ -517,11 +554,14 @@ declare_class!(
             .flatten()
         }
 
+        // VoiceOver reads an element's help seconds after its name, or never if
+        // the user goes on before that. It reads important custom content at
+        // once, but not for menu items, so only those have their description here.
         #[method_id(accessibilityHelp)]
         fn description(&self) -> Option<Id<NSString>> {
             self.resolve(|node| {
                 let wrapper = NodeWrapper(node);
-                wrapper.description().map(|description| NSString::from_str(&description))
+                wrapper.description().filter(|_| is_menu_item(node)).map(|description| NSString::from_str(&description))
             })
             .flatten()
         }
@@ -1064,13 +1104,35 @@ declare_class!(
             });
         }
 
+        #[method_id(accessibilityAttributeNames)]
+        fn accessibility_attribute_names(&self) -> Id<NSArray<NSString>> {
+            let names: Id<NSArray<NSString>> = unsafe { msg_send_id![super(self), accessibilityAttributeNames] };
+            let has_position = self.resolve(|node| node.position_in_set().is_some() && node.size_of_set().is_some());
+            if has_position == Some(true) {
+                let mut names = names.to_vec_retained();
+                names.push(NSString::from_str("AXARIAPosInSet"));
+                names.push(NSString::from_str("AXARIASetSize"));
+                NSArray::from_vec(names)
+            } else {
+                names
+            }
+        }
+
         #[method_id(accessibilityAttributeValue:)]
-        fn accessibility_attribute_value(&self, attr: &NSString) -> Option<Id<NSString>> {
+        fn accessibility_attribute_value(&self, attr: &NSString) -> Option<Id<NSObject>> {
             self.resolve(|node| {
+                // Browsers say this way which item it is of a list that's only
+                // partly there. Otherwise VoiceOver counts the ones that are.
+                let number = |n: Option<usize>| n.map(|n| Id::into_super(Id::into_super(NSNumber::new_usize(n))));
+                if attr == ns_string!("AXARIAPosInSet") {
+                    return number(node.size_of_set().and(node.position_in_set()));
+                } else if attr == ns_string!("AXARIASetSize") {
+                    return number(node.position_in_set().and(node.size_of_set()));
+                }
                 if attr == ns_string!("AXBrailleLabel") && node.has_braille_label() {
-                    return Some(NSString::from_str(node.braille_label().unwrap()))
+                    return Some(Id::into_super(NSString::from_str(node.braille_label().unwrap())))
                 } else if attr == ns_string!("AXBrailleRoleDescription") && node.has_braille_role_description() {
-                    return Some(NSString::from_str(node.braille_role_description().unwrap()))
+                    return Some(Id::into_super(NSString::from_str(node.braille_role_description().unwrap())))
                 }
 
                 None
@@ -1265,7 +1327,9 @@ declare_class!(
                     return node.is_dialog();
                 }
                 if selector == sel!(accessibilityAttributeValue:) {
-                    return node.has_braille_label() || node.has_braille_role_description()
+                    return node.has_braille_label()
+                        || node.has_braille_role_description()
+                        || (node.position_in_set().is_some() && node.size_of_set().is_some())
                 }
                 if selector == sel!(accessibilityURL) {
                     return node.supports_url();
@@ -1285,6 +1349,8 @@ declare_class!(
                     || selector == sel!(accessibilityIdentifier)
                     || selector == sel!(accessibilityTitle)
                     || selector == sel!(accessibilityHelp)
+                    || selector == sel!(accessibilityCustomContent)
+                    || selector == sel!(accessibilityAttributeNames)
                     || selector == sel!(accessibilityPlaceholderValue)
                     || selector == sel!(accessibilityValue)
                     || selector == sel!(accessibilityMinValue)

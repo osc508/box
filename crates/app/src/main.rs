@@ -582,10 +582,12 @@ struct Workspace {
     program_announcement: (String, bool),
     /// The tree last on screen, to tell when its current item changes.
     program_tree: Option<Arc<osc508::tree::Tree>>,
+    /// The last program's tree, which stays for a moment once it's gone.
+    last_program: RefCell<semantic::Lingering>,
     /// Its live regions that have nothing new to say.
     settled: semantic::Settled,
-    /// Waiting to say which dialog the program's focus moved into.
-    dialog_task: Option<gpui::Task<()>>,
+    /// Waiting to say which dialog or panel the program's focus moved into.
+    arrival_task: Option<gpui::Task<()>>,
     /// The names of the nodes the user is at in the program on screen.
     renames: semantic::Renames,
     /// The focused pane's cursor line and the caret's index in it, given
@@ -1109,8 +1111,9 @@ impl Workspace {
             announce_via: announce::Via::from_env(),
             program_announcement: Default::default(),
             program_tree: None,
+            last_program: RefCell::default(),
             settled: Default::default(),
-            dialog_task: None,
+            arrival_task: None,
             renames: Default::default(),
             live_output: String::new(),
             cursor_line: None,
@@ -1506,7 +1509,8 @@ impl Workspace {
         if self.debug_tab.is_some() {
             return None;
         }
-        semantic::Program::in_band(self.active_terminal()?)
+        let program = semantic::Program::in_band(self.active_terminal()?);
+        self.last_program.borrow_mut().keep(self.active.as_deref()?, program, Instant::now())
     }
 
     /// Where the focused program's cells are in the window, for its nodes'
@@ -1567,16 +1571,16 @@ impl Workspace {
         }
         let tree = program.map(|p| p.tree);
         let moved = self.program_tree.as_deref().zip(tree.as_deref()).and_then(|(old, new)| semantic::moved_to(old, new));
-        let entered = tree.as_deref().and_then(|new| semantic::entered_dialog(self.program_tree.as_deref(), new));
+        let arrival = tree.as_deref().and_then(|new| semantic::arrival(self.program_tree.as_deref(), new));
         self.program_tree = tree;
-        if let Some(dialog) = entered {
+        if let Some(arrival) = arrival {
             // VoiceOver cuts off an announcement when it starts on the node
             // that has the focus. One that comes once it has started waits its
             // turn. After 300 ms it sometimes says nothing.
-            self.dialog_task = Some(cx.spawn(async move |this, cx| {
+            self.arrival_task = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(150)).await;
                 let _ = this.update(cx, |this, cx| {
-                    let Some(text) = this.program_tree.as_deref().and_then(|t| semantic::introduce_dialog(t, dialog)) else { return };
+                    let Some(text) = this.program_tree.as_deref().and_then(|t| semantic::introduce(t, arrival)) else { return };
                     this.program_announcement = (announce::next_live_value(&this.program_announcement.0, &text), false);
                     cx.notify();
                 });
@@ -4653,6 +4657,17 @@ impl Workspace {
             self.reserved_y = px(0.0);
         }
         let mut program = self.focused_program();
+        if let Some(wait) = self.last_program.borrow_mut().goes_in(Instant::now()) {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |this: &mut Self, cx| {
+                    this.take_program_announcements(cx);
+                    this.observe_output(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         if let Some(wait) = self.settled.update(program.as_mut(), Instant::now()) {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(wait).await;
