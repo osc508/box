@@ -2,7 +2,7 @@
 
 ## gpui_platform_macos
 
-gpui_platform_macos 0.3.0 from crates.io, with two changes in
+gpui_platform_macos 0.3.0 from crates.io, with three changes in
 `src/window.rs` that VoiceOver needs:
 
 1. `a11y_init` tells the new AccessKit adapter whether the window is
@@ -18,8 +18,13 @@ gpui_platform_macos 0.3.0 from crates.io, with two changes in
    the focused element, so VoiceOver doesn't follow focus into the
    terminal, the palette or the find bar.
 
+3. `a11y_tree_update` posts a layout change when the focus moves to a node
+   that wasn't in the tree before, ahead of AccessKit's own events. This is
+   for VoiceOver, which didn't read the focus when a program's interface
+   appeared. AccessKit never posts one.
+
 Drop this and the `[patch.crates-io]` entry in `Cargo.toml` once gpui
-ships fixes for both.
+ships fixes for all three.
 
 ### Upstream status
 
@@ -62,3 +67,24 @@ yet.
   VoiceOver then skipped the group. Box uses invisible stand-ins
   (`a11y_proxy`) instead. It has the same cause as #200: prepaint replay
   and deferral ignore `window.a11y`. It could be a comment there.
+
+## gpui (osc508 branch only)
+
+gpui 0.3.0 from crates.io, with two methods added to
+`A11ySubtreeBuilder` in `src/window/a11y.rs`, so Box can graft the tree a
+program sends with OSC 508 (see `crates/app/src/semantic.rs`) under the
+terminal:
+
+1. `push_descendant` adds a synthetic node below another synthetic node,
+   rather than directly under the element.
+2. `set_active_descendant` reports a synthetic node as focused in place of
+   the element, so VoiceOver follows the program's own focus.
+
+## accesskit_macos (osc508 branch only)
+
+accesskit_macos 0.26.3 from crates.io, with one change in `src/node.rs`: a
+list option that can be checked is a checkbox rather than static text, so
+VoiceOver says "Basil, unchecked, checkbox" instead of just "Basil".
+Giving the node the checkbox role in Box would do that too, but AccessKit
+doesn't count checkboxes as list items, so the list would lose its
+selection. Not reported upstream yet.

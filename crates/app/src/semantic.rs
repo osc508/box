@@ -1,0 +1,1203 @@
+//! Accessibility trees from programs that speak OSC 508, the Semantic
+//! Tree Protocol (see the `osc508` crate).
+//!
+//! While a program's tree is on screen it's grafted under the terminal,
+//! with the program's focus as the terminal's active descendant, so
+//! VoiceOver reads its lists, buttons and text rather than its cells.
+//! Trees only arrive in the terminal's own output, so programs in zellij
+//! panes need a zellij that speaks the protocol (the OSC 508 zellij),
+//! which sends one tree composed from its panes.
+//!
+//! While a text field filters a list, the focus stays in the field so that
+//! VoiceOver echoes what's typed, and the field's `active` names the current
+//! item (§7.10). AccessKit would move the focus to that item, so Box
+//! announces it instead.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use accesskit::{Action, ActionData, Invalid, NodeId, Role, TextPosition, TextSelection, Toggled};
+use osc508::session::{Accepts, Request};
+use osc508::tree::{Checked, Live, Node, Presentation, Tree};
+use terminal::Terminal;
+
+/// Whether to ask for trees with no assistive technology attached, for
+/// testing programs: `BOX_OSC508_DEMAND=always`.
+pub fn always_wanted() -> bool {
+    static ALWAYS: OnceLock<bool> = OnceLock::new();
+    *ALWAYS.get_or_init(|| std::env::var("BOX_OSC508_DEMAND").is_ok_and(|v| v == "always"))
+}
+
+/// The tree to show for the terminal, and where to send its actions.
+#[derive(Clone)]
+pub struct Program {
+    /// Where actions go. None only in tests.
+    terminal: Option<Arc<Terminal>>,
+    pub tree: Arc<Tree>,
+    accepts: Accepts,
+    /// Keeps node ids apart from other surfaces'.
+    key: u64,
+    /// The live regions not to announce. See `Settled`.
+    settled: HashSet<u32>,
+    /// What live regions said before, if it's too early for something new.
+    held: HashMap<u32, Option<String>>,
+}
+
+/// Where cells are drawn, in device pixels: the pane's top left corner and
+/// a cell's size, with the pane's size and cursor row in cells.
+#[derive(Clone, Copy)]
+pub struct Cells {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub cols: i32,
+    pub rows: i32,
+    pub cursor_row: i32,
+}
+
+/// An action on a grafted node.
+#[derive(Clone, Copy)]
+pub enum Target {
+    /// Send it to the program.
+    Program,
+    /// VoiceOver's cursor landed on the node, so typing should go to the
+    /// terminal. The program isn't told: exploring changes nothing (§11.2).
+    TerminalFocus,
+}
+
+impl Program {
+    pub fn in_band(term: &Arc<Terminal>) -> Option<Self> {
+        let (tree, accepts) = term.semantic_tree()?;
+        Some(Self { terminal: Some(term.clone()), tree, accepts, key: hash(Arc::as_ptr(term) as usize), settled: HashSet::new(), held: HashMap::new() })
+    }
+
+    /// Whether the tree stands in for the terminal's text.
+    pub fn replaces_cells(&self) -> bool {
+        self.tree.presentation == Presentation::Replace
+    }
+
+    /// Whether the terminal is only what's around the program's interface,
+    /// not text of its own. VoiceOver stays in a text area when the focus
+    /// moves to something new inside it. And to AccessKit, the text of a text
+    /// area is that of every field in it: when one of several is empty,
+    /// AccessKit looks for the start of its line forever, and Box hangs.
+    pub fn is_container(&self) -> bool {
+        self.replaces_cells() || self.tree.nodes.values().any(|n| has_lines(n))
+    }
+
+    /// A node that gets another role is a different control (§7.2), so it's a
+    /// new node to AccessKit too. AccessKit doesn't tell the platform about a
+    /// changed role, and the focus would seem to stay where it was.
+    fn node_id(&self, id: u32) -> NodeId {
+        NodeId(hash((self.key, id, self.tree.nodes.get(&id).map(|n| n.role.as_str()))))
+    }
+
+    fn line_id(&self, id: u32, line: usize) -> NodeId {
+        NodeId(hash((self.node_id(id).0, "line", line)))
+    }
+
+    /// The platform actions a node gets. Standard ones the program lists
+    /// but can't be sent are left out, as are `focus`, which VoiceOver
+    /// asks for just by exploring, and `dismiss`, which AccessKit lacks.
+    fn node_actions(&self, node: &Node) -> Vec<Action> {
+        const STANDARD: [Action; 9] = [
+            Action::Click,
+            Action::Expand,
+            Action::Collapse,
+            Action::Increment,
+            Action::Decrement,
+            Action::ScrollIntoView,
+            Action::ScrollUp,
+            Action::ScrollDown,
+            Action::ShowContextMenu,
+        ];
+        let mut actions = vec![];
+        if self.accepts.numeric {
+            actions.extend(STANDARD.into_iter().filter(|a| standard_name(*a).is_some_and(|n| node.accepts(n))));
+            if !node.custom_actions.is_empty() {
+                actions.push(Action::CustomAction);
+            }
+        }
+        if self.accepts.text {
+            if node.accepts("set_value") {
+                actions.push(Action::SetValue);
+            }
+            if node.accepts("set_selection") {
+                actions.push(Action::SetTextSelection);
+            }
+        }
+        actions
+    }
+
+    /// Every action to listen for.
+    pub fn actions(&self) -> Vec<(NodeId, u32, Action, Target)> {
+        self.tree
+            .nodes
+            .values()
+            .flat_map(|node| {
+                let id = self.node_id(node.id);
+                self.node_actions(node)
+                    .into_iter()
+                    .map(move |a| (id, node.id, a, Target::Program))
+                    .chain([(id, node.id, Action::Focus, Target::TerminalFocus)])
+            })
+            .collect()
+    }
+
+    /// Sends an action VoiceOver asked for to the program.
+    pub fn act(&self, node: u32, action: Action, data: Option<&ActionData>) {
+        let Some(request) = self.request(node, action, data) else { return };
+        if let Some(term) = &self.terminal {
+            term.semantic_action(node, request);
+        }
+    }
+
+    fn request(&self, node: u32, action: Action, data: Option<&ActionData>) -> Option<Request> {
+        Some(match (action, data) {
+            (Action::SetValue, Some(ActionData::Value(v))) => Request::SetValue(v.to_string()),
+            (Action::SetValue, Some(ActionData::NumericValue(n))) => Request::SetNumber(*n),
+            (Action::CustomAction, Some(ActionData::CustomAction(id))) => Request::Custom((*id).try_into().ok()?),
+            (Action::SetTextSelection, Some(ActionData::SetTextSelection(s))) => {
+                let value = self.tree.nodes.get(&node)?.value.as_deref()?;
+                let offset = |p: TextPosition| {
+                    let line = (0..lines(value).len()).find(|i| self.line_id(node, *i) == p.node)?;
+                    Some(lines(value)[..line].iter().map(|l| l.chars().count()).sum::<usize>() + p.character_index)
+                };
+                Request::SetSelection { anchor: offset(s.anchor)?, focus: offset(s.focus)? }
+            }
+            (action, _) => Request::Standard(standard_name(action)?),
+        })
+    }
+
+    /// Adds the tree under the terminal, the element `builder` is building.
+    pub fn graft(&self, builder: &mut gpui::A11ySubtreeBuilder, cells: Option<Cells>) {
+        for (id, node) in self.build(cells) {
+            if id == self.node_id(self.tree.root) {
+                builder.push_child(id, node);
+            } else {
+                builder.push_descendant(id, node);
+            }
+        }
+        if self.is_container() {
+            builder.parent_node().set_role(Role::Group);
+        }
+        builder.set_active_descendant(self.node_id(self.tree.shown_focus(&self.tree.shown())));
+    }
+
+    fn build(&self, cells: Option<Cells>) -> Vec<(NodeId, accesskit::Node)> {
+        let mut built = vec![];
+        let shown = self.tree.shown();
+        let inner = self.inside_text();
+        for wire in self.tree.nodes.values() {
+            let mut node = self.translate(wire, cells);
+            // One that's hidden is ignored, and so is any but the focus's own
+            // (§7.10). AccessKit would show it, because it had the focus.
+            if let Some(active) = wire.active.filter(|a| wire.id == self.tree.focus && !is_editable(wire) && shown.contains(a)) {
+                node.set_active_descendant(self.node_id(active));
+            }
+            let mut children: Vec<_> = wire.children.iter().map(|c| self.node_id(*c)).collect();
+            if let Some(value) = wire.value.as_deref().filter(|_| has_lines(wire) && !inner.contains(&wire.id)) {
+                let lines = lines(value);
+                for (i, line) in lines.iter().enumerate() {
+                    let mut run = accesskit::Node::new(Role::TextRun);
+                    run.set_character_lengths(line.chars().map(|c| c.len_utf8() as u8).collect::<Vec<_>>());
+                    run.set_value(*line);
+                    children.push(self.line_id(wire.id, i));
+                    built.push((self.line_id(wire.id, i), run));
+                }
+                if let Some(sel) = wire.sel {
+                    let at = |offset| {
+                        let (line, character_index) = position(&lines, offset);
+                        TextPosition { node: self.line_id(wire.id, line), character_index }
+                    };
+                    node.set_text_selection(TextSelection { anchor: at(sel.anchor), focus: at(sel.focus) });
+                }
+            }
+            node.set_children(children);
+            built.push((self.node_id(wire.id), node));
+        }
+        built
+    }
+
+    /// The nodes inside one that AccessKit reads as text, such as the fields
+    /// of a form in a document. They only get a value, not lines, because
+    /// AccessKit would take the lines for the outer one's. See
+    /// `is_container`.
+    fn inside_text(&self) -> HashSet<u32> {
+        let mut inside = HashSet::new();
+        let holds = |n: &&Arc<Node>| is_text_field(n) || matches!(n.role.as_str(), "text" | "terminal");
+        let mut todo: Vec<_> = self.tree.nodes.values().filter(holds).flat_map(|n| &n.children).collect();
+        while let Some(id) = todo.pop() {
+            if inside.insert(*id) {
+                todo.extend(self.tree.nodes.get(id).into_iter().flat_map(|n| &n.children));
+            }
+        }
+        inside
+    }
+
+    fn translate(&self, wire: &Node, cells: Option<Cells>) -> accesskit::Node {
+        let mut node = accesskit::Node::new(role(wire));
+        let live = wire.liveness();
+        let mut label = wire.label.clone();
+        let mut value = wire.value.clone();
+        // AccessKit reads static text, and announces live regions, from
+        // the value alone.
+        if value.is_none() && (wire.role == "text" || live != Live::Off) {
+            value = label.take();
+        }
+        if let Some(before) = self.held.get(&wire.id) {
+            value = before.clone();
+        }
+        if wire.id == self.tree.root {
+            // Says whose interface this is (§11.1, §12.2).
+            let name = &self.tree.name;
+            label = Some(match label {
+                Some(l) if l != *name => format!("{name}, {l}"),
+                _ => name.clone(),
+            });
+        }
+        if let Some(v) = label {
+            node.set_label(v);
+        }
+        if let Some(v) = value {
+            node.set_value(v);
+        }
+        // AccessKit's macOS adapter doesn't pass on positions.
+        let position = wire.pos.zip(wire.size).map(|(pos, size)| format!("{pos} of {size}"));
+        let description: Vec<_> = wire.description.iter().cloned().chain(position).collect();
+        if !description.is_empty() {
+            node.set_description(description.join(", "));
+        }
+        if let Some(v) = &wire.placeholder {
+            node.set_placeholder(v.clone());
+        }
+        if let Some(v) = &wire.lang {
+            node.set_language(v.clone());
+        }
+        node.add_action(Action::Focus);
+        for action in self.node_actions(wire) {
+            node.add_action(action);
+        }
+        if !wire.custom_actions.is_empty() && self.accepts.numeric {
+            node.set_custom_actions(
+                wire.custom_actions.iter().map(|a| accesskit::CustomAction { id: a.id.into(), description: a.label.as_str().into() }).collect::<Vec<_>>(),
+            );
+        }
+        if let Some(v) = wire.selected {
+            node.set_selected(v);
+        }
+        if let Some(v) = wire.expanded {
+            node.set_expanded(v);
+        }
+        if let Some(v) = wire.checked {
+            node.set_toggled(match v {
+                Checked::True => Toggled::True,
+                Checked::False => Toggled::False,
+                Checked::Mixed => Toggled::Mixed,
+            });
+        } else if let Some(v) = wire.pressed {
+            node.set_toggled(v.into());
+        }
+        for (on, set) in [
+            (wire.busy, accesskit::Node::set_busy as fn(&mut accesskit::Node)),
+            (wire.disabled, accesskit::Node::set_disabled),
+            (wire.hidden, accesskit::Node::set_hidden),
+            (wire.required, accesskit::Node::set_required),
+            (wire.multiselectable, accesskit::Node::set_multiselectable),
+            (wire.readonly, accesskit::Node::set_read_only),
+        ] {
+            if on {
+                set(&mut node);
+            }
+        }
+        if wire.invalid {
+            node.set_invalid(Invalid::True);
+        }
+        for (value, set) in [
+            (wire.num, accesskit::Node::set_numeric_value as fn(&mut accesskit::Node, f64)),
+            (wire.min, accesskit::Node::set_min_numeric_value),
+            (wire.max, accesskit::Node::set_max_numeric_value),
+            (wire.step, accesskit::Node::set_numeric_value_step),
+        ] {
+            if let Some(v) = value {
+                set(&mut node, v);
+            }
+        }
+        for (value, set) in [
+            (wire.pos, accesskit::Node::set_position_in_set as fn(&mut accesskit::Node, usize)),
+            (wire.size, accesskit::Node::set_size_of_set),
+            (wire.level, accesskit::Node::set_level),
+            (wire.rows, accesskit::Node::set_row_count),
+            (wire.cols, accesskit::Node::set_column_count),
+            (wire.row, accesskit::Node::set_row_index),
+            (wire.col, accesskit::Node::set_column_index),
+        ] {
+            if let Some(v) = value {
+                set(&mut node, v);
+            }
+        }
+        match live {
+            _ if self.settled.contains(&wire.id) => {}
+            Live::Off => {}
+            Live::Polite => node.set_live(accesskit::Live::Polite),
+            Live::Assertive => node.set_live(accesskit::Live::Assertive),
+        }
+        // Relationships to nodes that don't exist are dropped.
+        let known = |ids: &[u32]| -> Vec<NodeId> {
+            ids.iter().filter(|i| self.tree.nodes.contains_key(i)).map(|i| self.node_id(*i)).collect()
+        };
+        for (ids, set) in [
+            (&wire.labelled_by, accesskit::Node::set_labelled_by as fn(&mut accesskit::Node, Vec<NodeId>)),
+            (&wire.described_by, accesskit::Node::set_described_by),
+            (&wire.controls, accesskit::Node::set_controls),
+        ] {
+            let ids = known(ids);
+            if !ids.is_empty() {
+                set(&mut node, ids);
+            }
+        }
+        if let Some(bounds) = cells.and_then(|c| self.bounds(wire, c)) {
+            node.set_bounds(bounds);
+        }
+        node
+    }
+
+    /// A node's cells as a rectangle in the window, cut off at the pane's
+    /// edges.
+    fn bounds(&self, wire: &Node, cells: Cells) -> Option<accesskit::Rect> {
+        let [col, row, cols, rows] = wire.bounds?.map(i64::from);
+        let top = match self.tree.region {
+            Some(region) => i64::from(cells.cursor_row) - i64::try_from(region.above()).ok()?,
+            None => 0,
+        };
+        let clip = |start: i64, len: i64, max: i32| (start.clamp(0, max.into()), start.saturating_add(len).clamp(0, max.into()));
+        let (x0, x1) = clip(col, cols, cells.cols);
+        let (y0, y1) = clip(top.saturating_add(row), rows, cells.rows);
+        (x0 < x1 && y0 < y1).then(|| accesskit::Rect {
+            x0: cells.x + x0 as f64 * cells.width,
+            y0: cells.y + y0 as f64 * cells.height,
+            x1: cells.x + x1 as f64 * cells.width,
+            y1: cells.y + y1 as f64 * cells.height,
+        })
+    }
+}
+
+fn hash(value: impl Hash) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    ("osc508", value).hash(&mut hasher);
+    hasher.finish()
+}
+
+fn standard_name(action: Action) -> Option<&'static str> {
+    Some(match action {
+        Action::Click => "click",
+        Action::Expand => "expand",
+        Action::Collapse => "collapse",
+        Action::Increment => "increment",
+        Action::Decrement => "decrement",
+        Action::ScrollIntoView => "scroll_into_view",
+        Action::ScrollUp => "scroll_up",
+        Action::ScrollDown => "scroll_down",
+        Action::ShowContextMenu => "show_context_menu",
+        _ => return None,
+    })
+}
+
+/// What to announce when the user moves through the items of the text field
+/// they're in, such as search results. Nothing while they type: that would
+/// talk over the echo.
+pub fn moved_to(before: &Tree, after: &Tree) -> Option<String> {
+    let (old, new) = (before.nodes.get(&before.focus)?, after.nodes.get(&after.focus)?);
+    if old.id != new.id || !is_editable(new) || old.value != new.value || old.active == new.active {
+        return None;
+    }
+    let shown = after.shown();
+    let item = after.nodes.get(&new.active?).filter(|n| shown.contains(&n.id) && shown.contains(&new.id))?;
+    let position = item.pos.zip(item.size).map(|(pos, size)| format!("{pos} of {size}"));
+    let said: Vec<_> = item.label.iter().chain(&item.value).chain(&item.description).cloned().chain(position).collect();
+    (!said.is_empty()).then(|| said.join(", "))
+}
+
+/// What a screen reader says about a node, apart from its state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Text {
+    role: String,
+    name: String,
+    value: Option<String>,
+    help: Option<String>,
+}
+
+/// What the nodes that the user is at say: the focused one, and the current
+/// item of a text field. Live regions are announced anyway.
+fn texts_at_user(tree: &Tree) -> BTreeMap<u32, Text> {
+    let focus = focus_path(tree);
+    let shown = tree.shown();
+    let field = focus.first().filter(|n| n.id == tree.focus && is_editable(n));
+    let item = field.and_then(|n| n.active).filter(|a| shown.contains(a)).map(|a| path_to(tree, a));
+    let mut found = BTreeMap::new();
+    for path in [Some(focus), item].into_iter().flatten() {
+        let Some(node) = path.first().filter(|_| path.iter().all(|n| n.liveness() == Live::Off)) else { continue };
+        let position = node.pos.zip(node.size).map(|(pos, size)| format!("{pos} of {size}"));
+        let help = node.description.iter().cloned().chain(position).collect::<Vec<_>>().join(", ");
+        let has_value = !is_editable(node) && !node.protected && node.num.is_none();
+        found.insert(
+            node.id,
+            Text {
+                role: node.role.clone(),
+                name: name(tree, node),
+                value: node.value.clone().filter(|_| has_value),
+                help: (!help.is_empty()).then_some(help),
+            },
+        );
+    }
+    found
+}
+
+/// Decides when to say that a node the user is at has a new name (§11.2). It
+/// stays the same node, so nothing makes the platform read it again, and
+/// VoiceOver keeps quiet about a changed title.
+#[derive(Default)]
+pub struct Renames {
+    /// The program that the texts are from.
+    program: Option<u64>,
+    known: BTreeMap<u32, Text>,
+    said_at: Option<Instant>,
+    due: Option<Instant>,
+}
+
+impl Renames {
+    /// Lets VoiceOver begin on a focused node first, as with dialogs, and
+    /// lets an update that comes in parts arrive.
+    const DELAY: Duration = Duration::from_millis(150);
+    /// The least time between two, after a key press and without one. Names
+    /// that change by themselves, such as a percentage, would never stop
+    /// talking.
+    const GAP_AFTER_KEY: Duration = Duration::from_millis(500);
+    const GAP: Duration = Duration::from_secs(5);
+
+    /// Takes the tree on screen, and returns how long to wait before calling
+    /// `say`, if there's something new to wait for.
+    pub fn update(&mut self, program: Option<&Program>, now: Instant, since_key: Duration) -> Option<Duration> {
+        let key = program.map(|p| p.key);
+        if key != self.program {
+            *self = Self { program: key, ..Default::default() };
+        }
+        let texts = program.map(|p| texts_at_user(&p.tree)).unwrap_or_default();
+        if !self.known.keys().any(|id| texts.contains_key(id)) {
+            // The user went elsewhere, so what was said before is over.
+            self.said_at = None;
+        }
+        // The platform reads a node when the user gets to it.
+        self.known = texts
+            .iter()
+            .map(|(id, text)| (*id, self.known.get(id).filter(|old| old.role == text.role).unwrap_or(text).clone()))
+            .collect();
+        if texts.iter().all(|(id, text)| self.known[id].name == text.name) {
+            return None;
+        }
+        let gap_ends = self.said_at.map(|at| {
+            let key_since = since_key < now.saturating_duration_since(at);
+            at + if key_since { Self::GAP_AFTER_KEY } else { Self::GAP }
+        });
+        let due = (now + Self::DELAY).max(gap_ends.unwrap_or(now));
+        // A key press can bring it forward, and then the later call does
+        // nothing.
+        if self.due.is_some_and(|d| d <= due) {
+            return None;
+        }
+        self.due = Some(due);
+        Some(due - now)
+    }
+
+    /// What to say, given what the tree says by now.
+    pub fn say(&mut self, program: Option<&Program>, now: Instant) -> Option<String> {
+        let program = program.filter(|p| Some(p.key) == self.program)?;
+        self.due.take_if(|due| *due <= now)?;
+        let mut said = vec![];
+        for (id, text) in texts_at_user(&program.tree) {
+            let Some(old) = self.known.get_mut(&id).filter(|old| old.role == text.role && old.name != text.name) else { continue };
+            // The name, and what else is new along with it.
+            let value = text.value.iter().filter(|_| text.value != old.value);
+            let help = text.help.iter().filter(|_| text.help != old.help);
+            said.extend([&text.name].into_iter().chain(value).chain(help).filter(|t| !t.is_empty()).cloned());
+            *old = text;
+        }
+        if said.is_empty() {
+            return None;
+        }
+        self.said_at = Some(now);
+        Some(said.join(", "))
+    }
+}
+
+/// The node that's reported as focused, and those around it up to the root.
+fn focus_path(tree: &Tree) -> Vec<&Node> {
+    let shown = tree.shown();
+    let mut id = tree.shown_focus(&shown);
+    if id == tree.focus
+        && let Some(node) = tree.nodes.get(&id).filter(|n| !is_editable(n))
+    {
+        id = node.active.filter(|a| shown.contains(a)).unwrap_or(id);
+    }
+    path_to(tree, id)
+}
+
+/// A node, and those around it up to the root.
+fn path_to(tree: &Tree, mut id: u32) -> Vec<&Node> {
+    let mut path: Vec<&Node> = tree.nodes.get(&id).map(|n| &**n).into_iter().collect();
+    while id != tree.root {
+        let Some(parent) = tree.nodes.values().find(|n| n.children.contains(&id)) else { break };
+        path.push(parent);
+        id = parent.id;
+    }
+    path
+}
+
+fn is_dialog(node: &Node) -> bool {
+    matches!(node.role.as_str(), "dialog" | "alertdialog")
+}
+
+/// The dialog that the focus moved into, if it did (§11.2). Nothing says so by
+/// itself, only that the focus is on one of its buttons. If the dialog has the
+/// focus itself, that says it.
+pub fn entered_dialog(before: Option<&Tree>, after: &Tree) -> Option<u32> {
+    let path = focus_path(after);
+    let dialog = path.iter().position(|n| is_dialog(n)).filter(|i| *i > 0).map(|i| path[i])?;
+    let was_in = before.is_some_and(|t| focus_path(t).iter().any(|n| n.id == dialog.id && n.role == dialog.role));
+    (!was_in).then_some(dialog.id)
+}
+
+/// What to say about a dialog the focus moved into, if it's still in there.
+/// Browsers have VoiceOver say the same, in the same order.
+pub fn introduce_dialog(tree: &Tree, id: u32) -> Option<String> {
+    let dialog = focus_path(tree).into_iter().find(|n| is_dialog(n)).filter(|n| n.id == id)?;
+    let mut said = vec![name(tree, dialog)];
+    if dialog.role == "alertdialog" {
+        said.push(dialog.description.clone().unwrap_or_else(|| texts(tree, &dialog.described_by)));
+    }
+    said.push("dialog".into());
+    said.retain(|s| !s.is_empty());
+    Some(said.join(", "))
+}
+
+fn name(tree: &Tree, node: &Node) -> String {
+    node.label.clone().unwrap_or_else(|| texts(tree, &node.labelled_by))
+}
+
+fn texts(tree: &Tree, ids: &[u32]) -> String {
+    ids.iter().map(|i| text(tree, *i)).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(", ")
+}
+
+/// The text of a node and what's in it.
+fn text(tree: &Tree, id: u32) -> String {
+    let Some(node) = tree.nodes.get(&id).filter(|n| !n.hidden) else { return String::new() };
+    let value = node.value.iter().filter(|_| !node.protected);
+    let own = node.label.iter().chain(value).cloned();
+    own.chain(node.children.iter().map(|c| text(tree, *c))).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(", ")
+}
+
+/// Whether the user can type in the node.
+fn is_editable(node: &Node) -> bool {
+    match node.role.as_str() {
+        "textbox" | "searchbox" => true,
+        "combobox" => (node.value.is_some() || node.sel.is_some()) && !node.readonly,
+        _ => false,
+    }
+}
+
+fn is_text_field(node: &Node) -> bool {
+    matches!(node.role.as_str(), "textbox" | "searchbox" | "combobox" | "document")
+}
+
+/// Whether the node gets its text as lines AccessKit can move through.
+fn has_lines(node: &Node) -> bool {
+    is_text_field(node) && node.value.is_some()
+}
+
+/// What a live region says.
+fn live_text(node: &Node) -> Option<&str> {
+    node.value.as_deref().or(node.label.as_deref()).filter(|_| node.liveness() != Live::Off)
+}
+
+/// Whether the focused node was checked or unchecked from one tree to the next.
+fn ticked(old: &Tree, new: &Tree) -> bool {
+    let focus = |t: &Tree| t.nodes.get(&t.focus).map(|n| (n.id, n.role.clone(), n.checked));
+    focus(old).zip(focus(new)).is_some_and(|(a, b)| (a.0, &a.1) == (b.0, &b.1) && a.2 != b.2)
+}
+
+/// Which live regions AccessKit shouldn't announce, or not yet.
+///
+/// Those that say what they said when their program came on screen: only
+/// changes since are news (§7.4). AccessKit would announce them all, right as
+/// the focus moves in, and the focus wouldn't be read.
+///
+/// And for a moment, those that change as the user ticks an item, which often
+/// changes a count too. VoiceOver doesn't say "checked" if the count is
+/// announced right away.
+#[derive(Default)]
+pub struct Settled {
+    program: Option<u64>,
+    tree: Option<Arc<Tree>>,
+    said: HashMap<u32, String>,
+    held: HashMap<u32, Option<String>>,
+    held_at: Option<Instant>,
+}
+
+impl Settled {
+    const HOLD: Duration = Duration::from_millis(150);
+
+    /// Call with each tree that's shown, before grafting it. Returns how long
+    /// to wait before showing it again, if something is held back.
+    pub fn update(&mut self, program: Option<&mut Program>, now: Instant) -> Option<Duration> {
+        let Some(program) = program else {
+            *self = Self::default();
+            return None;
+        };
+        let nodes = &program.tree.nodes;
+        if self.program != Some(program.key) {
+            *self = Self { program: Some(program.key), ..Self::default() };
+            self.said = nodes.values().filter_map(|n| Some((n.id, live_text(n)?.to_string()))).collect();
+        }
+        if self.held_at.is_some_and(|at| now >= at + Self::HOLD) {
+            self.held.clear();
+            self.held_at = None;
+        }
+        let mut wait = None;
+        if let Some(old) = self.tree.replace(program.tree.clone()).filter(|old| ticked(old, &program.tree)) {
+            for node in nodes.values().filter(|n| n.liveness() == Live::Polite) {
+                let before = old.nodes.get(&node.id).and_then(|n| live_text(n));
+                if before != live_text(node) {
+                    self.held.entry(node.id).or_insert(before.map(str::to_string));
+                }
+            }
+            if !self.held.is_empty() {
+                self.held_at = Some(now);
+                wait = Some(Self::HOLD);
+            }
+        }
+        let held = &self.held;
+        self.said.retain(|id, said| held.contains_key(id) || nodes.get(id).and_then(|n| live_text(n)) == Some(said));
+        program.settled = self.said.keys().copied().collect();
+        program.held = self.held.clone();
+        wait
+    }
+}
+
+/// `text` line by line, each with its newline. Always at least one.
+fn lines(text: &str) -> Vec<&str> {
+    let mut lines: Vec<_> = text.split_inclusive('\n').collect();
+    if lines.is_empty() || text.ends_with('\n') {
+        lines.push("");
+    }
+    lines
+}
+
+/// The line and character a code point offset falls on, kept in range.
+fn position(lines: &[&str], mut offset: usize) -> (usize, usize) {
+    for (i, line) in lines.iter().enumerate() {
+        let len = line.chars().count();
+        if offset < len || i + 1 == lines.len() {
+            return (i, offset.min(len));
+        }
+        offset -= len;
+    }
+    (0, 0)
+}
+
+/// Roles are ARIA's (§7.6). Anything else is generic.
+fn role(node: &Node) -> Role {
+    match node.role.as_str() {
+        "group" => Role::Group,
+        "region" => Role::Region,
+        "heading" => Role::Heading,
+        "paragraph" => Role::Paragraph,
+        "text" => Role::Label,
+        "separator" => Role::Splitter,
+        "toolbar" => Role::Toolbar,
+        "document" => Role::Document,
+        "log" => Role::Log,
+        "status" => Role::Status,
+        "alert" => Role::Alert,
+        "timer" => Role::Timer,
+        "figure" => Role::Figure,
+        "image" => Role::Image,
+        "note" => Role::Note,
+        "code" => Role::Code,
+        "terminal" => Role::Terminal,
+        "button" => Role::Button,
+        "link" => Role::Link,
+        "checkbox" => Role::CheckBox,
+        "radio" => Role::RadioButton,
+        "radiogroup" => Role::RadioGroup,
+        "switch" => Role::Switch,
+        "textbox" | "searchbox" if node.protected => Role::PasswordInput,
+        "textbox" if node.multiline => Role::MultilineTextInput,
+        "textbox" => Role::TextInput,
+        "searchbox" => Role::SearchInput,
+        "combobox" if is_editable(node) => Role::EditableComboBox,
+        "combobox" => Role::ComboBox,
+        "slider" => Role::Slider,
+        "spinbutton" => Role::SpinButton,
+        "progressbar" => Role::ProgressIndicator,
+        "meter" => Role::Meter,
+        "scrollbar" => Role::ScrollBar,
+        "list" => Role::List,
+        "listitem" => Role::ListItem,
+        "listbox" => Role::ListBox,
+        "option" => Role::ListBoxOption,
+        "menu" => Role::Menu,
+        "menubar" => Role::MenuBar,
+        "menuitem" => Role::MenuItem,
+        "menuitemcheckbox" => Role::MenuItemCheckBox,
+        "menuitemradio" => Role::MenuItemRadio,
+        "tablist" => Role::TabList,
+        "tab" => Role::Tab,
+        "tabpanel" => Role::TabPanel,
+        "tree" => Role::Tree,
+        "treeitem" => Role::TreeItem,
+        "table" => Role::Table,
+        "grid" => Role::Grid,
+        "row" => Role::Row,
+        "rowgroup" => Role::RowGroup,
+        "cell" => Role::Cell,
+        "gridcell" => Role::GridCell,
+        "columnheader" => Role::ColumnHeader,
+        "rowheader" => Role::RowHeader,
+        "dialog" => Role::Dialog,
+        "alertdialog" => Role::AlertDialog,
+        "tooltip" => Role::Tooltip,
+        _ => Role::GenericContainer,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn program(nodes: &str, accepts: Accepts) -> Program {
+        let json = format!(r#"{{"full":true,"seq":1,"root":1,"focus":2,"name":"atuin","region":{{"rows":3}},"nodes":{nodes}}}"#);
+        let tree = Tree::apply(None, osc508::tree::Update::parse(json.as_bytes()).unwrap()).unwrap();
+        Program { terminal: None, tree: Arc::new(tree), accepts, key: 1, settled: HashSet::new(), held: HashMap::new() }
+    }
+
+    fn built(p: &Program, id: u32) -> accesskit::Node {
+        p.build(Some(Cells { x: 10.0, y: 20.0, width: 8.0, height: 16.0, cols: 80, rows: 24, cursor_row: 9 }))
+            .into_iter()
+            .find(|(i, _)| *i == p.node_id(id))
+            .unwrap()
+            .1
+    }
+
+    const BOTH: Accepts = Accepts { numeric: true, text: true };
+    const NODES: &str = r#"[
+        {"id":1,"role":"group","label":"History","children":[2,3,4]},
+        {"id":2,"role":"textbox","multiline":true,"value":"añb\ncd","sel":{"anchor":1,"focus":5},"actions":["focus","set_value","set_selection"],"bounds":[2,1,200,1]},
+        {"id":3,"role":"status","label":"3 results"},
+        {"id":4,"role":"made-up","actions":["click"],"description":"Runs it","pos":1,"size":3,"labelled_by":[3,99]}]"#;
+
+    #[test]
+    fn nodes_become_platform_nodes() {
+        let p = program(NODES, BOTH);
+        let root = built(&p, 1);
+        assert_eq!((root.role(), root.label()), (Role::Group, Some("atuin, History")));
+        assert_eq!(root.children(), [p.node_id(2), p.node_id(3), p.node_id(4)]);
+        let status = built(&p, 3);
+        assert_eq!((status.value(), status.label(), status.live()), (Some("3 results"), None, Some(accesskit::Live::Polite)));
+        let other = built(&p, 4);
+        assert_eq!((other.role(), other.labelled_by()), (Role::GenericContainer, &[p.node_id(3)][..]));
+    }
+
+    #[test]
+    fn positions_are_read_from_the_description() {
+        let node = built(&program(NODES, BOTH), 4);
+        assert_eq!((node.description(), node.position_in_set()), (Some("Runs it, 1 of 3"), Some(1)));
+    }
+
+    #[test]
+    fn inline_bounds_count_back_from_the_cursor_and_stop_at_the_pane() {
+        // Three rows ending at row 9 start at row 7; the node is one down.
+        let b = built(&program(NODES, BOTH), 2).bounds().unwrap();
+        assert_eq!((b.x0, b.y0, b.x1, b.y1), (26.0, 148.0, 650.0, 164.0));
+    }
+
+    #[test]
+    fn inline_bounds_start_at_the_cursor_row_the_region_names() {
+        // Three rows drawn down from the cursor's start at row 9.
+        let mut p = program(NODES, BOTH);
+        let mut tree = (*p.tree).clone();
+        tree.region = Some(osc508::tree::Region { rows: 3, cursor: Some(0) });
+        p.tree = Arc::new(tree);
+        let b = built(&p, 2).bounds().unwrap();
+        assert_eq!((b.y0, b.y1), (20.0 + 10.0 * 16.0, 20.0 + 11.0 * 16.0));
+    }
+
+    #[test]
+    fn selections_convert_both_ways() {
+        let p = program(NODES, BOTH);
+        let sel = *built(&p, 2).text_selection().unwrap();
+        assert_eq!((sel.anchor.node, sel.anchor.character_index), (p.line_id(2, 0), 1));
+        assert_eq!((sel.focus.node, sel.focus.character_index), (p.line_id(2, 1), 1));
+        let request = p.request(2, Action::SetTextSelection, Some(&ActionData::SetTextSelection(sel)));
+        assert_eq!(request, Some(Request::SetSelection { anchor: 1, focus: 5 }));
+    }
+
+    #[test]
+    fn only_deliverable_actions_are_offered_and_focus_stays_in_box() {
+        let offered = |accepts, id| {
+            let mut actions: Vec<_> = program(NODES, accepts).actions().into_iter().filter(|a| a.1 == id && matches!(a.3, Target::Program)).map(|a| a.2).collect();
+            actions.sort_by_key(|a| *a as u8);
+            actions
+        };
+        assert_eq!(offered(Accepts::default(), 2), []);
+        assert_eq!(offered(Accepts { numeric: true, text: false }, 2), []);
+        assert_eq!(offered(BOTH, 2).len(), 2);
+        assert_eq!(offered(BOTH, 4), [Action::Click]);
+    }
+
+    fn filter(role: &str, value: &str, active: u32) -> Program {
+        program(
+            &format!(
+                r#"[{{"id":1,"role":"group","children":[2,3]}},
+                {{"id":2,"role":"{role}","label":"Search","value":"{value}","controls":[3],"active":{active}}},
+                {{"id":3,"role":"listbox","children":[4,5]}},
+                {{"id":4,"role":"option","label":"cargo build","pos":1,"size":2}},
+                {{"id":5,"role":"option","label":"cargo test","pos":2,"size":2}}]"#
+            ),
+            BOTH,
+        )
+    }
+
+    #[test]
+    fn text_fields_keep_the_focus_from_their_active_item() {
+        for role in ["textbox", "searchbox", "combobox"] {
+            assert_eq!(built(&filter(role, "cargo", 4), 2).active_descendant(), None, "{role}");
+        }
+        let p = filter("listbox", "", 4);
+        assert_eq!(built(&p, 2).active_descendant(), Some(p.node_id(4)));
+    }
+
+    #[test]
+    fn nothing_in_a_hidden_node_has_the_focus() {
+        let nodes = |hidden| {
+            format!(
+                r#"[{{"id":1,"role":"group","children":[2,3]}},
+                {{"id":2,"role":"listbox","active":5}},
+                {{"id":3,"role":"group","children":[4],"hidden":{hidden}}},
+                {{"id":4,"role":"group","children":[5]}},
+                {{"id":5,"role":"button","label":"Behind"}}]"#
+            )
+        };
+        let focus = |p: &Program| p.tree.shown_focus(&p.tree.shown());
+        let on = |hidden, focus| {
+            let mut p = program(&nodes(hidden), BOTH);
+            let mut tree = (*p.tree).clone();
+            tree.focus = focus;
+            p.tree = Arc::new(tree);
+            p
+        };
+        let p = on(true, 2);
+        assert_eq!((focus(&p), built(&p, 2).active_descendant()), (2, None));
+        let p = on(false, 2);
+        assert_eq!((focus(&p), built(&p, 2).active_descendant()), (2, Some(p.node_id(5))));
+        assert_eq!(focus(&on(true, 5)), 1);
+        assert_eq!(focus(&on(false, 5)), 5);
+    }
+
+    #[test]
+    fn moving_through_a_text_fields_items_is_announced() {
+        let said = |a: &Program, b: &Program| moved_to(&a.tree, &b.tree);
+        let first = filter("combobox", "cargo", 4);
+        assert_eq!(said(&first, &filter("combobox", "cargo", 5)).as_deref(), Some("cargo test, 2 of 2"));
+        assert_eq!(said(&first, &first), None);
+        assert_eq!(said(&first, &filter("combobox", "cargo t", 5)), None, "typing is echoed instead");
+        assert_eq!(said(&first, &filter("combobox", "cargo", 99)), None);
+        assert_eq!(said(&filter("listbox", "", 4), &filter("listbox", "", 5)), None, "the focus moves instead");
+    }
+
+    #[test]
+    fn new_names_are_said_where_the_user_is() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let ms = Duration::from_millis;
+        let never = Duration::from_secs(9999);
+        let button = |label: &str, fields: &str, focus| {
+            let mut p = program(
+                &format!(
+                    r#"[{{"id":1,"role":"group","children":[2,3]}},
+                    {{"id":2,"role":"button","label":"{label}"{fields}}},
+                    {{"id":3,"role":"button","label":"Other"}}]"#
+                ),
+                BOTH,
+            );
+            let mut tree = (*p.tree).clone();
+            tree.focus = focus;
+            p.tree = Arc::new(tree);
+            p
+        };
+        let b = |label: &str| button(label, "", 2);
+
+        let mut r = Renames::default();
+        assert_eq!(r.update(Some(&b("Pause")), at(0), never), None);
+        assert_eq!(r.update(Some(&b("Play")), at(1000), never), Some(ms(150)));
+        assert_eq!(r.update(Some(&b("Play")), at(1050), never), None, "already waiting");
+        assert_eq!(r.say(Some(&b("Play")), at(1100)), None, "too early");
+        assert_eq!(r.say(Some(&b("Play")), at(1150)).as_deref(), Some("Play"));
+        assert_eq!(r.say(Some(&b("Play")), at(1150)), None, "only once");
+        assert_eq!(r.update(Some(&b("Play")), at(1200), never), None);
+
+        // A name that keeps changing waits, less so after a key press.
+        assert_eq!(r.update(Some(&b("1%")), at(1250), never), Some(ms(4900)));
+        assert_eq!(r.update(Some(&b("2%")), at(1300), never), None);
+        assert_eq!(r.update(Some(&b("3%")), at(1350), ms(10)), Some(ms(300)));
+        assert_eq!(r.say(Some(&b("4%")), at(1650)).as_deref(), Some("4%"), "the latest");
+        assert_eq!(r.say(Some(&b("4%")), at(6150)), None);
+
+        // Not when it's back before it would be said, or the user has left.
+        r.update(Some(&b("Stop")), at(20_000), never);
+        r.update(Some(&b("4%")), at(20_050), never);
+        assert_eq!(r.say(Some(&b("4%")), at(20_150)), None);
+        r.update(Some(&b("Stop")), at(30_000), never);
+        assert_eq!(r.update(Some(&button("Stop", "", 3)), at(30_050), never), None);
+        assert_eq!(r.say(Some(&button("Stop", "", 3)), at(30_150)), None);
+        assert_eq!(r.update(Some(&b("Start")), at(31_000), never), None, "the focus moved there with it");
+
+        // Live regions say it themselves, and another program's nodes are others.
+        let live = |label| button(label, r#","live":"polite""#, 2);
+        let mut r = Renames::default();
+        r.update(Some(&live("Low")), at(0), never);
+        assert_eq!(r.update(Some(&live("High")), at(100), never), None);
+        r.update(Some(&b("Pause")), at(200), never);
+        let mut other = b("Play");
+        other.key += 1;
+        assert_eq!(r.update(Some(&other), at(300), never), None);
+
+        // A row with another item in it, focused or current.
+        for role in ["searchbox", "listbox"] {
+            let rows = |label: &str, pos| {
+                let mut p = filter(role, "", 4);
+                let mut tree = (*p.tree).clone();
+                let mut row = (*tree.nodes[&4]).clone();
+                (row.label, row.pos) = (Some(label.into()), Some(pos));
+                tree.nodes.insert(4, row.into());
+                tree.focus = 2;
+                p.tree = Arc::new(tree);
+                p
+            };
+            let mut r = Renames::default();
+            r.update(Some(&rows("cedar", 1)), at(0), never);
+            assert!(r.update(Some(&rows("dune", 2)), at(100), never).is_some(), "{role}");
+            assert_eq!(r.say(Some(&rows("dune", 2)), at(250)).as_deref(), Some("dune, 2 of 2"), "{role}");
+        }
+    }
+
+    #[test]
+    fn dialogs_are_introduced_when_the_focus_moves_in() {
+        let on = |role: &str, fields: &str, focus| {
+            let mut tree = (*program(
+                &format!(
+                    r#"[{{"id":1,"role":"group","children":[2,3]}},
+                    {{"id":2,"role":"button","label":"Delete"}},
+                    {{"id":3,"role":"{role}","children":[4,5,6],{fields}}},
+                    {{"id":4,"role":"text","label":"Three files"}},
+                    {{"id":5,"role":"button","label":"Cancel"}},
+                    {{"id":6,"role":"dialog","label":"More","children":[7]}},
+                    {{"id":7,"role":"button","label":"Help"}}]"#
+                ),
+                BOTH,
+            )
+            .tree)
+                .clone();
+            tree.focus = focus;
+            tree
+        };
+        let named = r#""label":"Really","description":"No way back""#;
+        let alert = |focus| on("alertdialog", named, focus);
+        let said = |a: &Tree, b: &Tree| entered_dialog(Some(a), b).and_then(|id| introduce_dialog(b, id));
+        assert_eq!(said(&alert(2), &alert(5)).as_deref(), Some("Really, No way back, dialog"));
+        assert_eq!(entered_dialog(None, &alert(5)), Some(3), "it was there from the start");
+        assert_eq!(said(&alert(5), &alert(4)), None, "it's still in there");
+        assert_eq!(said(&alert(5), &alert(7)).as_deref(), Some("More, dialog"));
+        assert_eq!(said(&alert(7), &alert(5)), None, "it was in there all along");
+        assert_eq!(said(&alert(5), &alert(2)), None);
+        assert_eq!(said(&alert(2), &alert(3)), None, "the dialog has the focus itself");
+        assert_eq!(introduce_dialog(&alert(2), 3), None, "the focus has left again");
+        assert_eq!(said(&on("dialog", named, 2), &on("dialog", named, 5)).as_deref(), Some("Really, dialog"));
+        let by = r#""labelled_by":[2],"described_by":[4]"#;
+        assert_eq!(said(&on("alertdialog", by, 2), &on("alertdialog", by, 5)).as_deref(), Some("Delete, Three files, dialog"));
+    }
+
+    #[test]
+    fn a_node_with_another_role_is_a_new_one() {
+        let with = |role: &str, label: &str| {
+            let mut p = program(
+                &format!(
+                    r#"[{{"id":1,"role":"group","children":[2]}},
+                    {{"id":2,"role":"{role}","label":"{label}","value":"a"}}]"#
+                ),
+                BOTH,
+            );
+            let mut tree = (*p.tree).clone();
+            tree.focus = 2;
+            p.tree = Arc::new(tree);
+            p
+        };
+        let update = |p: &Program| {
+            let mut top = accesskit::Node::new(Role::Window);
+            top.set_children([p.node_id(1)]);
+            let mut nodes = p.build(None);
+            nodes.push((NodeId(0), top));
+            accesskit::TreeUpdate {
+                nodes,
+                tree: Some(accesskit::Tree::new(NodeId(0))),
+                tree_id: accesskit::TreeId::ROOT,
+                focus: p.node_id(2),
+            }
+        };
+        struct Changes(Vec<(Option<Role>, Option<Role>)>);
+        impl accesskit_consumer::TreeChangeHandler for Changes {
+            fn node_added(&mut self, _: &accesskit_consumer::Node) {}
+            fn node_updated(&mut self, _: &accesskit_consumer::Node, _: &accesskit_consumer::Node) {}
+            fn focus_moved(&mut self, old: Option<&accesskit_consumer::Node>, new: Option<&accesskit_consumer::Node>) {
+                self.0.push((old.map(|n| n.role()), new.map(|n| n.role())));
+            }
+            fn node_removed(&mut self, _: &accesskit_consumer::Node) {}
+        }
+        let mut tree = accesskit_consumer::Tree::new(update(&with("option", "Dune")), true);
+        let mut moved = Changes(vec![]);
+        tree.update_and_process_changes(update(&with("option", "Elder")), &mut moved);
+        assert_eq!(moved.0, [], "a new label keeps the node");
+        tree.update_and_process_changes(update(&with("button", "Elder")), &mut moved);
+        assert_eq!(moved.0, [(Some(Role::ListBoxOption), Some(Role::Button))]);
+        // Its lines are new along with it.
+        tree.update_and_process_changes(update(&with("textbox", "Elder")), &mut moved);
+        tree.update_and_process_changes(update(&with("searchbox", "Elder")), &mut moved);
+        assert_eq!(moved.0.last(), Some(&(Some(Role::TextInput), Some(Role::SearchInput))));
+        assert_ne!(with("textbox", "").line_id(2, 0), with("searchbox", "").line_id(2, 0));
+    }
+
+    #[test]
+    fn accesskit_accepts_the_grafted_tree() {
+        let p = program(NODES, BOTH);
+        let window = NodeId(0);
+        let mut top = accesskit::Node::new(Role::Window);
+        top.set_children([p.node_id(1)]);
+        let mut nodes = p.build(None);
+        nodes.push((window, top));
+        let update = accesskit::TreeUpdate {
+            nodes,
+            tree: Some(accesskit::Tree::new(window)),
+            tree_id: accesskit::TreeId::ROOT,
+            focus: p.node_id(p.tree.focus),
+        };
+        let tree = accesskit_consumer::Tree::new(update, true);
+        let focus = tree.state().focus().unwrap();
+        assert_eq!((focus.role(), focus.value().as_deref()), (Role::MultilineTextInput, Some("añb\ncd")));
+        assert!(focus.supports_text_ranges());
+    }
+
+    /// AccessKit never finds the start of a line after an empty field when
+    /// both are the text of the same node.
+    #[test]
+    fn nothing_has_the_text_of_two_fields() {
+        let p = program(
+            r#"[{"id":1,"role":"group","children":[2,3,4,5]},{"id":2,"role":"textbox","value":"GET"},{"id":3,"role":"textbox","value":""},
+                {"id":4,"role":"combobox","value":"JSON"},{"id":5,"role":"document","value":"Form","children":[6]},
+                {"id":6,"role":"group","children":[7,8]},{"id":7,"role":"textbox","value":""},{"id":8,"role":"textbox","value":"b"}]"#,
+            BOTH,
+        );
+        assert!(p.is_container());
+        let window = NodeId(0);
+        let mut top = accesskit::Node::new(Role::Group);
+        top.set_children([p.node_id(1)]);
+        let mut nodes = p.build(None);
+        nodes.push((window, top));
+        let update = accesskit::TreeUpdate {
+            nodes,
+            tree: Some(accesskit::Tree::new(window)),
+            tree_id: accesskit::TreeId::ROOT,
+            focus: p.node_id(2),
+        };
+        let tree = accesskit_consumer::Tree::new(update, true);
+        let text = |id| {
+            let id = p.node_id(id);
+            let node = tree.state().root().children().next().unwrap();
+            let mut todo = vec![node];
+            while let Some(n) = todo.pop() {
+                if n.locate().0 == id {
+                    return n.supports_text_ranges().then(|| n.document_range().text());
+                }
+                todo.extend(n.children());
+            }
+            panic!("not in the tree");
+        };
+        assert_eq!([1, 2, 3, 4, 5].map(text), [None, Some("GET".into()), Some("".into()), Some("JSON".into()), Some("Form".into())]);
+        assert_eq!([7, 8].map(text), [None, None]);
+        assert_eq!(built(&p, 8).value(), Some("b"));
+    }
+
+    #[test]
+    fn only_changes_since_a_program_appeared_are_announced() {
+        let live = |settled: &mut Settled, text: &str| {
+            let mut p = program(
+                &format!(r#"[{{"id":1,"role":"group","children":[2,3]}},{{"id":2,"role":"button"}},{{"id":3,"role":"status","label":"{text}"}}]"#),
+                BOTH,
+            );
+            settled.update(Some(&mut p), Instant::now());
+            built(&p, 3).live()
+        };
+        let mut settled = Settled::default();
+        assert_eq!(live(&mut settled, "5 results"), None);
+        assert_eq!(live(&mut settled, "5 results"), None);
+        assert_eq!(live(&mut settled, "4 results"), Some(accesskit::Live::Polite));
+        assert_eq!(live(&mut settled, "5 results"), Some(accesskit::Live::Polite), "going back is news too");
+        settled.update(None, Instant::now());
+        assert_eq!(live(&mut settled, "5 results"), None);
+    }
+
+    #[test]
+    fn counts_wait_for_a_ticked_item() {
+        let mut settled = Settled::default();
+        let start = Instant::now();
+        let mut show = |ms: u64, basil: bool, count: &str| {
+            let mut p = program(
+                &format!(
+                    r#"[{{"id":1,"role":"listbox","children":[2,3]}},{{"id":2,"role":"option","label":"Basil","checked":{basil}}},
+                        {{"id":3,"role":"status","label":"{count}"}}]"#
+                ),
+                BOTH,
+            );
+            let wait = settled.update(Some(&mut p), start + Duration::from_millis(ms));
+            let node = built(&p, 3);
+            (wait.is_some(), node.value().unwrap().to_string(), node.live().is_some())
+        };
+        let is = |wait, text: &str, live| (wait, text.to_string(), live);
+        assert_eq!(show(0, false, "0 packed"), is(false, "0 packed", false));
+        // The old text stays silent for as long as it's there.
+        assert_eq!(show(10, true, "1 packed"), is(true, "0 packed", false));
+        assert_eq!(show(100, true, "1 packed"), is(false, "0 packed", false));
+        assert_eq!(show(160, true, "1 packed"), is(false, "1 packed", true));
+        // By itself a count doesn't wait.
+        assert_eq!(show(170, true, "one packed"), is(false, "one packed", true));
+        // Unticking and ticking again quickly only says the last one.
+        assert_eq!(show(200, false, "0 packed"), is(true, "one packed", true));
+        assert_eq!(show(300, true, "1 packed"), is(true, "one packed", true));
+        assert_eq!(show(400, true, "1 packed"), is(false, "one packed", true));
+        assert_eq!(show(450, true, "1 packed"), is(false, "1 packed", true));
+    }
+
+    #[test]
+    fn every_role_in_the_spec_is_mapped() {
+        for name in "group region heading paragraph text separator toolbar document log status alert timer figure image note code terminal \
+            button link checkbox radio radiogroup switch textbox searchbox combobox slider spinbutton progressbar meter scrollbar \
+            list listitem listbox option menu menubar menuitem menuitemcheckbox menuitemradio tablist tab tabpanel tree treeitem \
+            table grid row rowgroup cell gridcell columnheader rowheader dialog alertdialog tooltip"
+            .split_whitespace()
+        {
+            let node = Node::parse(&serde_json::json!({"id": 1, "role": name})).unwrap();
+            assert_ne!(role(&node), Role::GenericContainer, "{name}");
+        }
+    }
+}

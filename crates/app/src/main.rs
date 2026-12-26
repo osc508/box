@@ -15,6 +15,7 @@ mod keys;
 mod links;
 mod mouse;
 mod palette;
+mod semantic;
 mod terminal_view;
 mod theme;
 mod window_state;
@@ -576,6 +577,17 @@ struct Workspace {
     announce_via: announce::Via,
     /// The value of the terminal's live region: the last thing spoken.
     live_output: String,
+    /// The last thing a program asked to have announced, and whether it
+    /// should interrupt.
+    program_announcement: (String, bool),
+    /// The tree last on screen, to tell when its current item changes.
+    program_tree: Option<Arc<osc508::tree::Tree>>,
+    /// Its live regions that have nothing new to say.
+    settled: semantic::Settled,
+    /// Waiting to say which dialog the program's focus moved into.
+    dialog_task: Option<gpui::Task<()>>,
+    /// The names of the nodes the user is at in the program on screen.
+    renames: semantic::Renames,
     /// The focused pane's cursor line and the caret's index in it, given
     /// to VoiceOver as the terminal's text so it echoes typing.
     cursor_line: Option<(String, usize)>,
@@ -752,6 +764,7 @@ impl Workspace {
                     let output = this.active_terminal().is_some_and(|t| t.take_dirty());
                     if output {
                         this.last_output = Instant::now();
+                        this.take_program_announcements(cx);
                         this.observe_output(cx);
                     }
                     let mut dirty = false;
@@ -794,6 +807,18 @@ impl Workspace {
         }
         zellij::reap_orphans();
         zellij::debug::start();
+        // Ask again for trees that are overdue.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let Ok(()) = this.read_with(cx, |this, _| {
+                    this.terminals.values().for_each(|t| t.poll_semantics());
+                }) else {
+                    break;
+                };
+            }
+        })
+        .detach();
         // Keep box:debug current while it's shown.
         cx.spawn(async move |this, cx| {
             loop {
@@ -1082,6 +1107,11 @@ impl Workspace {
             announcer: Default::default(),
             announce_task: None,
             announce_via: announce::Via::from_env(),
+            program_announcement: Default::default(),
+            program_tree: None,
+            settled: Default::default(),
+            dialog_task: None,
+            renames: Default::default(),
             live_output: String::new(),
             cursor_line: None,
             pending_cursor_line: None,
@@ -1469,6 +1499,97 @@ impl Workspace {
         for (session, tab_id, title, body) in posts {
             notify::post(&session, tab_id, &title, &body);
         }
+    }
+
+    /// The program on screen that describes itself with OSC 508, if any.
+    fn focused_program(&self) -> Option<semantic::Program> {
+        if self.debug_tab.is_some() {
+            return None;
+        }
+        semantic::Program::in_band(self.active_terminal()?)
+    }
+
+    /// Where the focused program's cells are in the window, for its nodes'
+    /// bounds.
+    fn program_cells(&self, scale: f32) -> Option<semantic::Cells> {
+        let g = self.term_geometry.get()?;
+        let cursor = self.active_terminal()?.cursor_position().0;
+        // Trees come from the multiplexer, so they cover the whole grid.
+        let (x, y, cols, rows) = (0, 0, g.cols, g.rows);
+        let region = self.painted_regions().and_then(|rs| rs.into_iter().find(|r| (r.rect.x, r.rect.y) == (x, y)));
+        let (dx, dy) = region.map_or((px(0.0), px(0.0)), |r| (r.offset_x, r.offset_y));
+        let device = |p: Pixels| f64::from(f32::from(p) * scale);
+        Some(semantic::Cells {
+            x: device(g.origin.x + g.cell_width * x as f32 + dx),
+            y: device(g.origin.y + g.line_height * y as f32 + dy),
+            width: device(g.cell_width),
+            height: device(g.line_height),
+            cols: cols as i32,
+            rows: rows as i32,
+            cursor_row: cursor as i32 - y as i32,
+        })
+    }
+
+    /// Tells every program whether anything is reading accessibility
+    /// trees, so they only send them when something is.
+    fn update_program_demand(&self, window: &Window) {
+        let wanted = window.is_a11y_active() || semantic::always_wanted();
+        for (session, term) in &self.terminals {
+            term.set_semantics_wanted(wanted);
+            for line in term.take_semantic_log() {
+                zellij::debug::event("osc508", Some(session), format!("in-band: {line}"));
+            }
+        }
+    }
+
+    /// Takes what programs asked to have announced, keeping what came from
+    /// the one on screen, along with the item its user moved to.
+    fn take_program_announcements(&mut self, cx: &mut Context<Self>) {
+        let mut said = vec![];
+        for (session, term) in &self.terminals {
+            let taken = term.take_semantic_announcements();
+            if self.active.as_ref() == Some(session) {
+                said = taken;
+            }
+        }
+        let program = self.focused_program();
+        if let Some(wait) = self.renames.update(program.as_ref(), Instant::now(), announce::since_key()) {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |this, cx| {
+                    let program = this.focused_program();
+                    let Some(text) = this.renames.say(program.as_ref(), Instant::now()) else { return };
+                    this.program_announcement = (announce::next_live_value(&this.program_announcement.0, &text), false);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        let tree = program.map(|p| p.tree);
+        let moved = self.program_tree.as_deref().zip(tree.as_deref()).and_then(|(old, new)| semantic::moved_to(old, new));
+        let entered = tree.as_deref().and_then(|new| semantic::entered_dialog(self.program_tree.as_deref(), new));
+        self.program_tree = tree;
+        if let Some(dialog) = entered {
+            // VoiceOver cuts off an announcement when it starts on the node
+            // that has the focus. One that comes once it has started waits its
+            // turn. After 300 ms it sometimes says nothing.
+            self.dialog_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+                let _ = this.update(cx, |this, cx| {
+                    let Some(text) = this.program_tree.as_deref().and_then(|t| semantic::introduce_dialog(t, dialog)) else { return };
+                    this.program_announcement = (announce::next_live_value(&this.program_announcement.0, &text), false);
+                    cx.notify();
+                });
+            }));
+        }
+        if said.is_empty() && moved.is_none() {
+            return;
+        }
+        // Moving interrupts, as it does when the focus moves.
+        let assertive = moved.is_some() || said.iter().any(|a| a.assertive);
+        let text = moved.into_iter().chain(said.into_iter().map(|a| a.text)).collect::<Vec<_>>().join("\n");
+        // Not logged, unlike Box's own announcements (§12.4).
+        self.program_announcement = (announce::next_live_value(&self.program_announcement.0, &text), assertive);
     }
 
     fn active_tab(&self) -> Option<(&str, &zellij::Tab)> {
@@ -2534,6 +2655,14 @@ impl Workspace {
     fn observe_output(&mut self, cx: &mut Context<Self>) {
         if !announce::voice_over_enabled() {
             self.announcer.reset();
+            self.cursor_line = None;
+            self.pending_cursor_line = None;
+            return;
+        }
+        // The program describes itself, so its cells aren't read out.
+        if self.focused_program().is_some_and(|p| p.replaces_cells()) {
+            self.announcer.reset();
+            self.announce_task = None;
             self.cursor_line = None;
             self.pending_cursor_line = None;
             return;
@@ -4498,6 +4627,7 @@ impl Workspace {
     /// handles over it. Rendered by `TerminalPane`.
     fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let focused = self.focus.is_focused(window);
+        self.update_program_demand(window);
         if self.palette_fade.is_some() {
             window.request_animation_frame();
         }
@@ -4522,6 +4652,14 @@ impl Workspace {
         } else if !chrome {
             self.reserved_y = px(0.0);
         }
+        let mut program = self.focused_program();
+        if let Some(wait) = self.settled.update(program.as_mut(), Instant::now()) {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
         match self.active_terminal() {
             Some(term) => div()
                 .id("terminal")
@@ -4532,7 +4670,25 @@ impl Workspace {
                     // an update AccessKit announces, not a new node.
                     let value = self.live_output.clone();
                     let cursor_line = self.cursor_line.clone();
+                    let (said, assertive) = self.program_announcement.clone();
+                    let program = program.map(|p| {
+                        let cells = self.program_cells(window.scale_factor());
+                        (p, cells)
+                    });
                     move |builder| {
+                        let id = builder.synthetic_node_id("program-announcement");
+                        let mut node = accesskit::Node::new(accesskit::Role::Label);
+                        node.set_value(said);
+                        node.set_live(if assertive { accesskit::Live::Assertive } else { accesskit::Live::Polite });
+                        builder.push_child(id, node);
+                        let mut is_container = false;
+                        if let Some((program, cells)) = program {
+                            program.graft(builder, cells);
+                            if program.replaces_cells() {
+                                return;
+                            }
+                            is_container = program.is_container();
+                        }
                         let id = builder.synthetic_node_id("output");
                         let mut node = accesskit::Node::new(accesskit::Role::Label);
                         node.set_value(value);
@@ -4541,7 +4697,7 @@ impl Workspace {
                         // With a text run the terminal is a text area to
                         // VoiceOver, which echoes typing as the line and
                         // caret change.
-                        if let Some((text, caret)) = cursor_line {
+                        if let Some((text, caret)) = cursor_line.filter(|_| !is_container) {
                             let id = builder.synthetic_node_id("cursor-line");
                             let mut run = accesskit::Node::new(accesskit::Role::TextRun);
                             run.set_character_lengths(text.chars().map(|c| c.len_utf8() as u8).collect::<Vec<_>>());
@@ -4598,6 +4754,24 @@ impl Workspace {
                         |_, _, _| {},
                         move |bounds, _, window, cx| {
                             window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx)
+                        },
+                    )
+                    .absolute()
+                    .size_full()
+                })
+                .child({
+                    let program = self.focused_program();
+                    gpui::canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            let Some(program) = program.filter(|_| window.is_a11y_active()) else { return };
+                            for (id, node, action, target) in program.actions() {
+                                let program = program.clone();
+                                window.on_a11y_action(id, action, move |data, _, _| match target {
+                                    semantic::Target::Program => program.act(node, action, data),
+                                    semantic::Target::TerminalFocus => set_a11y_on_terminal(true),
+                                });
+                            }
                         },
                     )
                     .absolute()

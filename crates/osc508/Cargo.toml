@@ -1,0 +1,15 @@
+[package]
+name = "osc508"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+base64 = "0.22"
+serde_json = "1.0.157"
+# The version alacritty_terminal uses.
+vte = "0.15"
+
+[dev-dependencies]
+# The demo puts the terminal in raw mode.
+libc = "0.2"

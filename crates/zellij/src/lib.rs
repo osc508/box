@@ -288,13 +288,24 @@ static BINARY: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None)
 /// to see what Box does without it.
 pub const BINARY_ENV: &str = "BOX_ZELLIJ_PATH";
 
-/// Look for zellij again: `$BOX_ZELLIJ_PATH` if set, otherwise on PATH. The
-/// result is what every zellij command run from then on uses.
+/// The OSC 508 zellij, relative to HOME. Programs in panes only reach Box's
+/// accessibility tree through a zellij that passes OSC 508 on, so it's
+/// preferred to any on PATH.
+const OSC508_ZELLIJ: &str = "osc508/zellij-osc508/target/release/zellij";
+
+/// Look for zellij again: `$BOX_ZELLIJ_PATH` if set, otherwise the OSC 508
+/// zellij if it's built, otherwise on PATH. The result is what every
+/// zellij command run from then on uses.
 pub fn locate() -> Option<PathBuf> {
     let found = match std::env::var_os(BINARY_ENV).filter(|v| !v.is_empty()) {
         Some(path) => Some(PathBuf::from(path)).filter(|p| p.is_file()),
-        None => std::env::var_os("PATH")
-            .and_then(|p| std::env::split_paths(&p).map(|d| d.join("zellij")).find(|f| f.is_file())),
+        None => std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(OSC508_ZELLIJ))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                std::env::var_os("PATH")
+                    .and_then(|p| std::env::split_paths(&p).map(|d| d.join("zellij")).find(|f| f.is_file()))
+            }),
     };
     *BINARY.write().unwrap_or_else(|e| e.into_inner()) = found.clone();
     found

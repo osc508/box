@@ -40,19 +40,20 @@ use objc2::{
 )]
 use objc2_app_kit::NSFilenamesPboardType;
 use objc2_app_kit::{
-    NSAlert, NSAlertStyle, NSAppearance, NSAutoresizingMaskOptions, NSBackingStoreType, NSBeep,
-    NSButton, NSColor, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
-    NSDraggingImageComponentIconKey, NSDraggingItem, NSEventModifierFlags, NSEventType,
-    NSPasteboardWriting, NSRequestUserAttentionType, NSScreen, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowAnimationBehavior,
-    NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode,
-    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSAccessibilityLayoutChangedNotification, NSAccessibilityPostNotificationWithUserInfo,
+    NSAccessibilityUIElementsKey, NSAlert, NSAlertStyle, NSAppearance, NSAutoresizingMaskOptions,
+    NSBackingStoreType, NSBeep, NSButton, NSColor, NSDragOperation, NSDraggingContext,
+    NSDraggingImageComponent, NSDraggingImageComponentIconKey, NSDraggingItem,
+    NSEventModifierFlags, NSEventType, NSPasteboardWriting, NSRequestUserAttentionType, NSScreen,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSWindow,
+    NSWindowAnimationBehavior, NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState,
+    NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
-    NSArray, NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint, NSProcessInfo, NSRect,
-    NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSUInteger, NSURL,
+    NSArray, NSDictionary, NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint, NSProcessInfo,
+    NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSUInteger, NSURL,
 };
 use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeFolder};
 use parking_lot::Mutex;
@@ -718,6 +719,8 @@ struct MacWindowState {
     activated_least_once: bool,
     closed: Arc<AtomicBool>,
     accesskit_adapter: Option<accesskit_macos::SubclassingAdapter>,
+    /// The nodes in the last accessibility tree.
+    a11y_nodes: std::collections::HashSet<accesskit::NodeId>,
     // The parent window if this window is a sheet (Dialog kind)
     sheet_parent: Option<*mut AnyObject>,
     native_views: native_views::NativeViews,
@@ -1232,6 +1235,7 @@ impl MacWindow {
                     activated_least_once: false,
                     closed: Arc::new(AtomicBool::new(false)),
                     accesskit_adapter: None,
+                    a11y_nodes: Default::default(),
                     sheet_parent: None,
                     native_views: native_views::NativeViews::default(),
                 })
@@ -2634,19 +2638,52 @@ impl PlatformWindow for MacWindow {
     }
 
     fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
-        let events = {
+        let (events, window, focus_is_new) = {
             let mut lock = self.0.lock();
-            lock.accesskit_adapter
+            let nodes = tree_update.nodes.iter().map(|(id, _)| *id).collect();
+            let before = mem::replace(&mut lock.a11y_nodes, nodes);
+            let focus_is_new = !before.contains(&tree_update.focus);
+            let events = lock
+                .accesskit_adapter
                 .as_mut()
-                .and_then(|adapter| adapter.update_if_active(|| tree_update))
+                .and_then(|adapter| adapter.update_if_active(|| tree_update));
+            (events, lock.native_window, focus_is_new)
         };
         if let Some(events) = events {
+            if focus_is_new {
+                post_layout_changed(window);
+            }
             events.raise();
         }
     }
 
     fn a11y_update_window_bounds(&self) {
         // macOS handles window bounds tracking automatically via NSAccessibility.
+    }
+}
+
+/// Tells VoiceOver that there are new elements, and which one has the focus.
+/// It doesn't follow the focus to an element it doesn't know about yet, and
+/// AccessKit never says that there are any.
+fn post_layout_changed(window: *mut AnyObject) {
+    unsafe {
+        let view: Option<Retained<NSView>> = msg_send![window, contentView];
+        let Some(view) = view else { return };
+        let top: Option<Retained<NSArray<AnyObject>>> = msg_send![&*view, accessibilityChildren];
+        let Some(top) = top.and_then(|top| top.firstObject()) else {
+            return;
+        };
+        let focus: Option<Retained<AnyObject>> = msg_send![&*view, accessibilityFocusedUIElement];
+        let elements = NSArray::from_retained_slice(&focus.into_iter().collect::<Vec<_>>());
+        let info: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::from_retained_objects(
+            &[NSAccessibilityUIElementsKey],
+            &[Retained::into_super(Retained::into_super(elements))],
+        );
+        NSAccessibilityPostNotificationWithUserInfo(
+            &top,
+            NSAccessibilityLayoutChangedNotification,
+            Some(&info),
+        );
     }
 }
 
