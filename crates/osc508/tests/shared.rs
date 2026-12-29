@@ -22,7 +22,7 @@ fn node(n: &Node) -> Value {
         "role": n.role, "label": n.label, "value": n.value, "children": n.children, "actions": n.actions,
         "custom_actions": n.custom_actions.iter().map(|a| json!({"id": a.id, "label": a.label})).collect::<Vec<_>>(),
         "selected": n.selected, "busy": n.busy, "protected": n.protected, "num": n.num, "pos": n.pos, "size": n.size,
-        "level": n.level, "row": n.row, "bounds": n.bounds,
+        "level": n.level, "row": n.row, "bounds": n.bounds, "labelled_by": n.labelled_by, "described_by": n.described_by, "controls": n.controls,
         "checked": n.checked.map(|c| match c {
             Checked::True => json!(true),
             Checked::False => json!(false),

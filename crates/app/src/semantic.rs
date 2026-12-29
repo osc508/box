@@ -858,8 +858,40 @@ fn name(tree: &Tree, node: &Node) -> String {
     node.label.clone().unwrap_or_else(|| texts(tree, &node.labelled_by))
 }
 
+/// How much text a name or description made from other nodes can have, and
+/// how many nodes it can be made from.
+const MAX_RELATED_TEXT: usize = 4096;
+const MAX_RELATED_NODES: usize = 1000;
+
+/// What the nodes that another one refers to say, with everything in them.
+/// Every node of a tree can refer to one that holds the whole tree, so this
+/// stops at a limit instead of reading all of it for each.
 fn texts(tree: &Tree, ids: &[u32]) -> String {
-    ids.iter().map(|i| text(tree, *i)).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(", ")
+    let mut all = String::new();
+    let mut left = MAX_RELATED_NODES;
+    let mut todo: Vec<u32> = ids.iter().rev().copied().collect();
+    while let Some(id) = todo.pop() {
+        if left == 0 || all.len() >= MAX_RELATED_TEXT {
+            break;
+        }
+        left -= 1;
+        let Some(node) = tree.nodes.get(&id).filter(|n| !n.hidden) else { continue };
+        let value = node.value.iter().filter(|_| !node.protected);
+        for part in node.label.iter().chain(value).filter(|t| !t.is_empty()) {
+            let mut end = part.len().min(MAX_RELATED_TEXT.saturating_sub(all.len()));
+            while !part.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end > 0 {
+                if !all.is_empty() {
+                    all.push_str(", ");
+                }
+                all.push_str(&part[..end]);
+            }
+        }
+        todo.extend(node.children.iter().rev());
+    }
+    all
 }
 
 /// The text of a node and what's in it.
@@ -1515,6 +1547,25 @@ mod tests {
         assert_eq!(said(&on("dialog", named, 2), &on("dialog", named, 5)).as_deref(), Some("Really, dialog"));
         let by = r#""labelled_by":[2],"described_by":[4]"#;
         assert_eq!(said(&on("alertdialog", by, 2), &on("alertdialog", by, 5)).as_deref(), Some("Delete, Three files, dialog"));
+    }
+
+    #[test]
+    fn there_is_a_limit_to_the_text_of_other_nodes() {
+        let long = "é".repeat(1500);
+        let p = program(
+            &format!(
+                r#"[{{"id":1,"role":"group","children":[2,5]}},
+                {{"id":2,"role":"group","label":"Help","children":[3,4]}},
+                {{"id":3,"role":"text","value":"{long}"}},
+                {{"id":4,"role":"text","value":"{long}"}},
+                {{"id":5,"role":"text","value":"end"}}]"#
+            ),
+            BOTH,
+        );
+        let said = texts(&p.tree, &[2, 5]);
+        assert!(said.starts_with("Help, éé") && !said.ends_with("end"));
+        assert!(said.len() <= MAX_RELATED_TEXT + 2 && said.len() > 4000);
+        assert_eq!(texts(&p.tree, &[5, 99, 3]), format!("end, {long}"));
     }
 
     #[test]

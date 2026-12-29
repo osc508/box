@@ -13,6 +13,8 @@ const MAX_CHILDREN: usize = 2000;
 const MAX_TEXT: usize = 1024;
 const MAX_VALUE: usize = 16 * 1024;
 const MAX_CUSTOM_ACTIONS: usize = 16;
+/// How many ids count of each list of related nodes.
+const MAX_RELATED: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Checked {
@@ -176,7 +178,19 @@ impl Node {
         let index = |key: &str| from.get(key).and_then(count).map(|n| n as usize);
         let ordinal = |key: &str| index(key).filter(|n| *n > 0);
         let items = |key: &str| from.get(key).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-        let ids = |key: &str| items(key).iter().filter_map(node_id).collect();
+        // Only the first different ids count, up to a limit.
+        let ids = |key: &str| {
+            let mut kept = Vec::new();
+            for id in items(key).iter().filter_map(node_id) {
+                if !kept.contains(&id) {
+                    kept.push(id);
+                    if kept.len() == MAX_RELATED {
+                        break;
+                    }
+                }
+            }
+            kept
+        };
 
         // Draft 0.3.22 gave these fields new names, but programs that are
         // already out still send the old ones. The new name wins.
