@@ -13,6 +13,7 @@ accesskit = "0.24"
 gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "font-kit"] }
 kdl = "6.7.1"
 libc = "0.2"
+osc508 = { version = "0.1.0", path = "../osc508" }
 block2 = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSAccessibility", "NSAccessibilityConstants", "NSApplication", "NSDockTile", "NSResponder", "NSWindow", "NSWorkspace"] }
@@ -21,3 +22,8 @@ objc2-user-notifications = { version = "0.3", features = ["block2", "UNNotificat
 procinfo = { version = "0.1.0", path = "../procinfo" }
 terminal = { version = "0.1.0", path = "../terminal" }
 zellij = { version = "0.1.0", path = "../zellij" }
+
+[dev-dependencies]
+# What the macOS adapter reads trees through.
+accesskit_consumer = "0.38"
+serde_json = "1.0.157"

@@ -1,5 +1,7 @@
 //! Spoken announcements for VoiceOver.
 
+use std::time::Duration;
+
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -11,6 +13,17 @@ use objc2_foundation::{NSDictionary, NSNumber, NSString};
 
 pub fn voice_over_enabled() -> bool {
     NSWorkspace::sharedWorkspace().isVoiceOverEnabled()
+}
+
+/// How long ago a key was pressed. VoiceOver's own keys count too.
+pub fn since_key() -> Duration {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        safe fn CGEventSourceSecondsSinceLastEventType(state: i32, event: u32) -> f64;
+    }
+    const COMBINED_SESSION: i32 = 0;
+    const KEY_DOWN: u32 = 10;
+    Duration::try_from_secs_f64(CGEventSourceSecondsSinceLastEventType(COMBINED_SESSION, KEY_DOWN)).unwrap_or(Duration::MAX)
 }
 
 /// Asks VoiceOver to read `text` out, without moving its cursor.
