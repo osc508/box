@@ -37,7 +37,8 @@ enum Input {
     Supported(bool),
     /// DA1: anything unanswered by now won't be.
     Fence,
-    Capabilities,
+    /// With the session key, if the terminal gives one (§6.2).
+    Capabilities(Option<String>),
     Demand,
     Idle,
     Action { node: u32, name: String, data: Value },
@@ -76,7 +77,8 @@ impl vte::Perform for Parser {
             (b"", 'B', _) => Input::Key(Key::Down),
             (b"?$", 'y', [2508, state, ..]) => Input::Supported(*state == 1 || *state == 2),
             (b"?", 'c', _) => Input::Fence,
-            (b"?", 'y', [508, 1, ..]) => Input::Capabilities,
+            (b"?", 'y', [508, 1, _, _, _, _, _, a, b, c, ..]) if *a > 0 && *b > 0 && *c > 0 => Input::Capabilities(Some(format!("{a}.{b}.{c}"))),
+            (b"?", 'y', [508, 1, ..]) => Input::Capabilities(None),
             (b"?", 'y', [508, 2, ..]) => Input::Demand,
             (b"?", 'y', [508, 3]) => Input::Idle,
             (b"?", 'y', [508, 4, hi, lo, code, ..]) => {
@@ -105,6 +107,8 @@ struct App {
     /// Whether the terminal supports OSC 508.
     supported: bool,
     demanded: bool,
+    /// What the terminal wants back in every sequence.
+    key: Option<String>,
     seq: u64,
     /// The nodes as last sent, to send only what changes.
     sent: BTreeMap<u32, Value>,
@@ -147,7 +151,7 @@ impl App {
         let state = if self.demanded { "demanded" } else { "idle" };
         out += &format!("\r\n\x1b[2m{transport}, {state}, seq {}, last heard: {}\x1b[0m\x1b[1;{}H", self.seq, self.heard, self.query.chars().count() + 3);
         if let Some(update) = self.update().filter(|_| self.supported) {
-            out += &osc("update", self.seq, &update);
+            out += &osc("update", self.seq, self.key.as_deref(), &update);
         }
         out += "\x1b[?2026l";
         print(&out);
@@ -182,7 +186,7 @@ impl App {
         self.chosen = Some(text.into());
         let message = json!({"text": format!("Ran {text}"), "priority": "assertive"});
         if self.supported {
-            print(&osc("announce", self.seq, &message));
+            print(&osc("announce", self.seq, self.key.as_deref(), &message));
         }
     }
 
@@ -202,7 +206,10 @@ impl App {
             Input::Key(Key::Down) => self.selected = (self.selected + 1).min(self.results().len().saturating_sub(1)),
             Input::Key(Key::Enter) => self.choose(),
             Input::Supported(_) | Input::Fence => {}
-            Input::Capabilities => self.heard = "capabilities".into(),
+            Input::Capabilities(key) => {
+                self.key = key;
+                self.heard = "capabilities".into();
+            }
             Input::Demand => {
                 self.demanded = true;
                 self.sent.clear();
@@ -234,14 +241,15 @@ impl App {
 }
 
 /// `payload` as one OSC 508 message, in as many chunks as it takes.
-fn osc(kind: &str, id: u64, payload: &Value) -> String {
+fn osc(kind: &str, id: u64, key: Option<&str>, payload: &Value) -> String {
+    let key = key.map_or(String::new(), |k| format!(":k={k}"));
     let full = if payload["full"] == true { ":f=1" } else { "" };
     let payload = encode(payload.to_string().as_bytes());
     let chunks: Vec<_> = payload.as_bytes().chunks(4000).collect();
     let last = chunks.len() - 1;
     let chunk = |(n, c): (usize, &&[u8])| {
         let more = if n < last { ":m=1" } else { "" };
-        format!("\x1b]508;t={kind}{full}:i={id}:n={n}{more};{}\x1b\\", std::str::from_utf8(c).unwrap())
+        format!("\x1b]508;t={kind}{full}{key}:i={id}:n={n}{more};{}\x1b\\", std::str::from_utf8(c).unwrap())
     };
     chunks.iter().enumerate().map(chunk).collect()
 }
@@ -315,6 +323,7 @@ fn main() {
         chosen: None,
         supported,
         demanded: false,
+        key: None,
         seq: 0,
         sent: BTreeMap::new(),
         heard: "nothing".into(),

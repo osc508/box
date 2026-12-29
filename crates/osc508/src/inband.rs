@@ -30,6 +30,11 @@ fn digits(text: &str) -> Option<u32> {
     text.bytes().all(|b| b.is_ascii_digit()).then(|| text.parse().ok())?
 }
 
+/// The session key that a sequence's params give, or nothing.
+fn key(params: &str) -> &str {
+    params.split(':').rev().find_map(|p| p.strip_prefix("k=")).unwrap_or_default()
+}
+
 pub fn decode(base64: &[u8]) -> Option<Vec<u8>> {
     DECODER.decode(base64).ok()
 }
@@ -285,6 +290,10 @@ impl Reader {
                     session.end();
                 }
             }
+            // Without the key it's text that was only printed, such as a
+            // file or a log with a sequence in it. It's as if it wasn't
+            // there, so it doesn't interrupt a message in chunks (§6.2).
+            Event::Osc { params, .. } if !session.has_key(key(&params)) => {}
             Event::Osc { len, params, payload } => {
                 if let Some(message) = self.assembler.push(len, &params, &payload, now) {
                     session.message(message, now);
@@ -301,6 +310,7 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::Key;
 
     const FULL: &str = r#"{"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":[{"id":1,"role":"group","label":"hello"}]}"#;
 
@@ -315,6 +325,7 @@ mod tests {
     impl Rig {
         fn new() -> Self {
             let session = Mutex::new(Session::default());
+            session.lock().unwrap().fix_key(Key::new([12345, 54321, 33333]).unwrap());
             session.lock().unwrap().set_wanted(true, Instant::now());
             Self { reader: Reader::default(), session, drawn: vec![], replies: String::new(), now: Instant::now() }
         }
@@ -331,6 +342,10 @@ mod tests {
     }
 
     fn osc(params: &str, payload: &str) -> String {
+        without_key(&format!("{params}:k=12345.54321.33333"), payload)
+    }
+
+    fn without_key(params: &str, payload: &str) -> String {
         format!("\x1b]508;{params};{payload}\x1b\\")
     }
 
@@ -344,7 +359,7 @@ mod tests {
         rig.read(&full());
         assert!(!rig.has_tree());
         rig.read("\x1b[?2508h\x1b[?2509h");
-        assert_eq!(rig.replies, "\x1b[?508;1;1;4;1024;10000;7y\x1b[?508;2y");
+        assert_eq!(rig.replies, "\x1b[?508;1;1;4;1024;10000;7;12345;54321;33333y\x1b[?508;2y");
         assert!(rig.read(&full()).has_tree());
         assert!(!rig.read("\x1b[?2508l").has_tree());
     }
@@ -359,6 +374,23 @@ mod tests {
         }
         assert_eq!(rig.drawn, text.as_bytes());
         assert!(rig.has_tree());
+    }
+
+    #[test]
+    fn sequences_without_the_key_are_ignored() {
+        let payload = encode(FULL.as_bytes());
+        let mut rig = Rig::new();
+        rig.read("\x1b[?2508h");
+        for params in ["t=update:f=1", "t=update:f=1:k=1.1.1", "k=12345.54321.33333:t=update:f=1:k=1.1.1"] {
+            assert!(!rig.read(&without_key(params, &payload)).has_tree(), "{params}");
+        }
+        // They don't interrupt a message in chunks, or ask for a new tree.
+        let (a, b) = payload.split_at(32);
+        rig.read(&osc("t=update:f=1:i=7:n=0:m=1", a)).read(&without_key("t=clear", "")).read(&without_key("t=update:f=1:i=7:n=1", "AAAA"));
+        assert!(rig.read(&osc("t=update:f=1:i=7:n=1", b)).has_tree());
+        rig.replies.clear();
+        rig.read(&without_key("t=update", &encode(br#"{"seq":9}"#))).read(&without_key("t=clear", ""));
+        assert!(rig.has_tree() && rig.replies.is_empty());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! One program's session (§6).
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -62,10 +63,48 @@ const CUSTOM: u16 = 12;
 /// The standard actions sent as text.
 pub const TEXT_ACTIONS: [&str; 2] = ["set_value", "set_selection"];
 
+/// Tells the program that started a session from text that is only printed,
+/// such as a file or a log. It's sent to the program with the
+/// capabilities, where printed text can't see it, and every sequence has
+/// to repeat it (§6.2). Its `Debug` hides it, so it can't end up in a log.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Key([u16; 3]);
+
+impl Key {
+    /// None if a part is 0, because an empty parameter counts as 0 (§5).
+    pub fn new(parts: [u16; 3]) -> Option<Self> {
+        (!parts.contains(&0)).then_some(Self(parts))
+    }
+
+    /// None if the system has no randomness to give.
+    fn random() -> Option<Self> {
+        loop {
+            let mut bytes = [0; 6];
+            getrandom::fill(&mut bytes).ok()?;
+            let part = |at| u16::from_ne_bytes([bytes[at], bytes[at + 1]]);
+            if let Some(key) = Self::new([part(0), part(2), part(4)]) {
+                return Some(key);
+            }
+        }
+    }
+
+    /// Whether `text` is this key, written exactly as it should be.
+    fn matches(&self, text: &str) -> bool {
+        let [a, b, c] = self.0;
+        format!("{a}.{b}.{c}") == text
+    }
+}
+
+impl fmt::Debug for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Key(hidden)")
+    }
+}
+
 /// A message to the program (§5).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reply {
-    Capabilities,
+    Capabilities(Key),
     /// Asks for a full tree. True when resynchronising after a rejected
     /// update (reason 1), false when a consumer starts wanting trees (§5).
     Demand(bool),
@@ -77,9 +116,9 @@ impl Reply {
     /// As escape sequences (§3.2, §9.3).
     pub fn to_bytes(&self) -> Vec<u8> {
         match self {
-            Self::Capabilities => {
+            Self::Capabilities(Key([a, b, c])) => {
                 let (chunk, message) = (CHUNK_BYTES / 1024, MESSAGE_BYTES / 1024);
-                format!("\x1b[?508;1;{VERSION};{chunk};{message};{MAX_NODES};{FLAGS}y").into_bytes()
+                format!("\x1b[?508;1;{VERSION};{chunk};{message};{MAX_NODES};{FLAGS};{a};{b};{c}y").into_bytes()
             }
             Self::Demand(false) => b"\x1b[?508;2y".to_vec(),
             Self::Demand(true) => b"\x1b[?508;2;1y".to_vec(),
@@ -161,6 +200,9 @@ struct Waiting {
 #[derive(Debug, Default)]
 pub struct Session {
     enabled: bool,
+    /// What every sequence has to repeat. New for each session.
+    key: Option<Key>,
+    fixed_key: Option<Key>,
     accepts: Accepts,
     /// Whether a consumer is attached.
     wanted: bool,
@@ -176,12 +218,18 @@ pub struct Session {
 impl Session {
     /// Starts a session, replacing any the last program left behind. The
     /// action modes start off, so a program never gets an OSC because a
-    /// crashed one asked for them.
+    /// crashed one asked for them. Every session gets a new key, also if
+    /// the mode was already set, and without one there's no session.
     pub fn enable(&mut self, now: Instant) {
         self.end();
+        let Some(key) = self.fixed_key.or_else(Key::random) else {
+            self.note("no randomness for a key");
+            return;
+        };
         self.enabled = true;
+        self.key = Some(key);
         self.note("enable");
-        self.replies.push(Reply::Capabilities);
+        self.replies.push(Reply::Capabilities(key));
         if self.wanted {
             self.demand(DEMAND_RETRY, now, false);
         }
@@ -194,12 +242,24 @@ impl Session {
             self.note("end");
         }
         self.enabled = false;
+        self.key = None;
         self.accepts = Accepts::default();
         self.tree = None;
         self.waiting = None;
         self.bad_trees = 0;
         self.replies.clear();
         self.announcements.clear();
+    }
+
+    /// Uses the same key for every session. Only for tests, which have to
+    /// know it.
+    pub fn fix_key(&mut self, key: Key) {
+        self.fixed_key = Some(key);
+    }
+
+    /// Whether `text` is the session's key.
+    pub fn has_key(&self, text: &str) -> bool {
+        self.key.is_some_and(|key| key.matches(text))
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -403,7 +463,7 @@ mod tests {
         let mut s = Session::default();
         s.set_wanted(true, now);
         s.enable(now);
-        assert_eq!(s.take_replies(), [Reply::Capabilities, Reply::Demand(false)]);
+        assert_eq!(s.take_replies(), [Reply::Capabilities(s.key.unwrap()), Reply::Demand(false)]);
         update(&mut s, FULL, now);
         s
     }
@@ -422,7 +482,7 @@ mod tests {
         let now = Instant::now();
         let mut s = Session::default();
         s.enable(now);
-        assert_eq!(s.take_replies(), [Reply::Capabilities]);
+        assert_eq!(s.take_replies(), [Reply::Capabilities(s.key.unwrap())]);
         s.set_wanted(true, now);
         s.set_wanted(true, now);
         s.set_wanted(false, now);
@@ -528,6 +588,27 @@ mod tests {
         s.enable(now);
         assert!(s.tree().is_none());
         assert_eq!(s.accepts(), Accepts::default());
+    }
+
+    #[test]
+    fn every_session_has_its_own_key() {
+        let now = Instant::now();
+        let mut s = started(now);
+        let old = s.key.unwrap();
+        s.enable(now);
+        assert!(s.key.unwrap() != old);
+        assert_eq!(format!("{old:?}"), "Key(hidden)");
+        s.end();
+        assert!(!s.has_key("") && !s.has_key("0.0.0"));
+
+        s.fix_key(Key::new([1, 65535, 20]).unwrap());
+        s.enable(now);
+        assert!(s.has_key("1.65535.20"));
+        for wrong in ["", "1.65535", "1.65535.2", "1.65535.20.1", "01.65535.20", "+1.65535.20", "1;65535;20"] {
+            assert!(!s.has_key(wrong), "{wrong}");
+        }
+        assert_eq!(s.take_replies()[0].to_bytes(), b"\x1b[?508;1;1;4;1024;10000;7;1;65535;20y");
+        assert!(Key::new([1, 0, 3]).is_none());
     }
 
     #[test]

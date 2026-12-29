@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use osc508::inband::Reader;
-use osc508::session::Session;
+use osc508::session::{Key, Session};
 use osc508::tree::{Checked, Live, Node, Presentation, Reject, Tree, Update};
 use serde_json::{Map, Value, json};
 
@@ -91,6 +91,7 @@ fn messages() {
         let mut now = Instant::now();
         let session = Mutex::new(Session::default());
         let mut reader = Reader::default();
+        session.lock().unwrap().fix_key(Key::new([12345, 54321, 33333]).unwrap());
         session.lock().unwrap().set_wanted(true, now);
         reader.read(b"\x1b[?2508h", &session, now, |_| {}, |_| {});
         for write in case["writes"].as_array().unwrap() {

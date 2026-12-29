@@ -896,11 +896,15 @@ mod tests {
 
     #[test]
     fn osc508_detection_tree_and_action() {
-        // Detect, enable, send a tree, then show every byte that came back.
+        // Detect, enable, send a tree with the key that comes back, then show
+        // every byte that came back.
         let tree = r#"{"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":[{"id":1,"role":"button","label":"Go","actions":["click"]}]}"#;
         let script = format!(
-            "stty raw -echo; printf '\\033[?2508$p\\033[c\\033[?2508h\\033[?2509h\\033]508;t=update:f=1;{}\\033\\\\'; \
-             dd bs=1 count=66 2>/dev/null | tr '\\033' E; sleep 5",
+            "stty raw -echo; printf '\\033[?2508$p\\033[c\\033[?2508h\\033[?2509h'; r=; \
+             while r=$r$(dd bs=1 count=1 2>/dev/null); do case $r in *508\\;1\\;*y) break;; esac; done; \
+             k=$(printf %s \"${{r#*;10000;7;}}\" | tr -d y | tr ';' .); \
+             printf '\\033]508;t=update:f=1:k=%s;{}\\033\\\\' \"$k\"; \
+             (printf %s \"$r\"; dd bs=1 count=24 2>/dev/null) | tr '\\033' E; sleep 5",
             osc508::inband::encode(tree.as_bytes())
         );
         let mut cmd = CommandBuilder::new("sh");
@@ -916,9 +920,13 @@ mod tests {
         assert_eq!(term.semantic_tree().unwrap().0.nodes[&1].label.as_deref(), Some("Go"));
         term.set_semantics_wanted(true);
         assert!(term.semantic_action(1, osc508::session::Request::Standard("click")));
-        let expected = "E[?2508;2$yE[?6cE[?508;1;1;4;1024;10000;7yE[?508;2yE[?508;4;0;1;1y";
-        wait(&|| screen_text(&term).contains(expected));
-        assert!(screen_text(&term).contains(expected), "{}", screen_text(&term));
+        // The key between them is random.
+        let is_shown = || {
+            let text = screen_text(&term);
+            text.contains("E[?2508;2$yE[?6cE[?508;1;1;4;1024;10000;7;") && text.contains("yE[?508;2yE[?508;4;0;1;1y")
+        };
+        wait(&is_shown);
+        assert!(is_shown(), "{}", screen_text(&term));
     }
 
     fn cell(term: &Terminal, row: usize, col: usize) -> Cell {
