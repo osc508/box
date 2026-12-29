@@ -87,7 +87,9 @@ fn bounds(from: &Value) -> Option<[i32; 4]> {
     cells?.try_into().ok().filter(|[_, _, cols, rows]: &[i32; 4]| *cols >= 0 && *rows >= 0)
 }
 
-/// A node (§7.3), without the fields that couldn't be used (§8.6).
+/// A node (§7.3), without the fields that couldn't be used (§8.6). `active`,
+/// `sel` and `protected` are now `active_descendant`, `selection` and `secret`
+/// in the protocol.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Node {
     pub id: u32,
@@ -176,6 +178,12 @@ impl Node {
         let items = |key: &str| from.get(key).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
         let ids = |key: &str| items(key).iter().filter_map(node_id).collect();
 
+        // Draft 0.3.22 gave these fields new names, but programs that are
+        // already out still send the old ones. The new name wins.
+        let renamed = |new: &str, old: &str| from.get(new).filter(|v| !v.is_null()).or_else(|| from.get(old));
+        // Any mistake counts as true, so it can't expose a password.
+        let hides = |key: &str| !matches!(from.get(key), None | Some(Value::Null | Value::Bool(false)));
+
         let actions: Vec<&str> = items("actions").iter().filter_map(Value::as_str).collect();
         if actions.iter().any(|a| a.contains(char::is_control)) {
             return Err(Reject::Node(id, "control character in actions"));
@@ -202,8 +210,7 @@ impl Node {
             hidden: flag("hidden"),
             required: flag("required"),
             invalid: flag("invalid"),
-            // Any mistake counts as true, so it can't expose a password.
-            protected: !matches!(from.get("protected"), None | Some(Value::Null | Value::Bool(false))),
+            protected: hides("secret") || hides("protected"),
             multiline: flag("multiline"),
             multiselectable: flag("multiselectable"),
             readonly: flag("readonly"),
@@ -222,8 +229,8 @@ impl Node {
             labelled_by: ids("labelled_by"),
             described_by: ids("described_by"),
             controls: ids("controls"),
-            active: from.get("active").and_then(node_id),
-            sel: from.get("sel").and_then(Selection::parse),
+            active: renamed("active_descendant", "active").and_then(node_id),
+            sel: renamed("selection", "sel").and_then(Selection::parse),
             bounds: from.get("bounds").and_then(bounds),
             lang: text("lang"),
         };
@@ -607,6 +614,38 @@ mod tests {
         assert!(node(&format!(r#""label":"{}""#, "x".repeat(1025))).is_err());
         assert_eq!(node(r#""label":"a\u202eb""#).unwrap().label.as_deref(), Some("a\u{200b}b"));
         assert_eq!(node(r#""value":"hunter2","protected":true"#).unwrap().value, None);
+    }
+
+    #[test]
+    fn takes_new_and_old_names() {
+        let node = |rest: &str| {
+            let json = format!(r#"{{"seq":2,"nodes":[{{"id":3,"role":"combobox","value":"hunter2",{rest}}}]}}"#);
+            apply(&json).unwrap().nodes[&3].clone()
+        };
+        for fields in [
+            r#""active_descendant":7,"selection":{"anchor":1,"focus":2}"#,
+            r#""active":7,"sel":{"anchor":1,"focus":2}"#,
+            // The new name wins, whichever comes first, unless it's null.
+            r#""active_descendant":7,"active":8,"sel":{"anchor":0,"focus":0},"selection":{"anchor":1,"focus":2}"#,
+            r#""active_descendant":null,"active":7,"selection":null,"sel":{"anchor":1,"focus":2}"#,
+        ] {
+            let node = node(fields);
+            assert_eq!(node.active, Some(7), "{fields}");
+            assert_eq!(node.sel, Some(Selection { anchor: 1, focus: 2 }), "{fields}");
+        }
+        // Either one hides a password, whatever the other says.
+        for fields in [
+            r#""secret":true"#,
+            r#""secret":"no""#,
+            r#""secret":0"#,
+            r#""secret":true,"protected":false"#,
+            r#""secret":false,"protected":true"#,
+        ] {
+            let node = node(&format!(r#"{fields},"selection":{{"anchor":7,"focus":7}}"#));
+            assert!(node.protected, "{fields}");
+            assert_eq!((&node.value, node.sel), (&None, None), "{fields}");
+        }
+        assert!(!node(r#""secret":false,"protected":null"#).protected);
     }
 
     #[test]
