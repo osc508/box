@@ -465,7 +465,16 @@ struct Text {
     role: String,
     name: String,
     value: Option<String>,
+    description: Option<String>,
+    /// The description and position.
     help: Option<String>,
+}
+
+impl Text {
+    /// One that everything about a node is news to.
+    fn nothing(role: &str) -> Self {
+        Self { role: role.into(), name: String::new(), value: None, description: None, help: None }
+    }
 }
 
 /// What the nodes that the user is at say: the focused one, and the current
@@ -485,6 +494,7 @@ fn texts_at_user(tree: &Tree) -> BTreeMap<u32, Text> {
                 role: node.role.clone(),
                 name: name(tree, node),
                 value: node.value.clone().filter(|_| has_value),
+                description: node.description.clone(),
                 help: help(node),
             },
         );
@@ -502,9 +512,31 @@ pub struct Renames {
     known: BTreeMap<u32, Text>,
     said_at: Option<Instant>,
     due: Option<Instant>,
+    /// The text field the user was in last, and what was in it.
+    field: Option<(u32, String)>,
+    /// Its current item: the id, role and name.
+    item: Option<(u32, String, String)>,
+    /// When the field's text last changed, and when another item last became
+    /// current.
+    typed_at: Option<Instant>,
+    suggested_at: Option<Instant>,
+    /// Whether the latest tree has another item because of what was typed.
+    suggests: bool,
+    /// Whether that item waits for the user to stop typing.
+    waits_for_pause: bool,
+    /// The suggestion that was said last, and when VoiceOver may be done with
+    /// it. Never, if it was dropped before it was said.
+    suggestion: Option<(String, Option<Instant>)>,
 }
 
 impl Renames {
+    /// How long typing has to stop before a suggestion is said, or the echo of
+    /// the next letter cuts it off.
+    const PAUSE: Duration = Duration::from_millis(250);
+    /// Roughly how long a character takes to say. Nothing tells when VoiceOver
+    /// is done.
+    const TIME_PER_CHARACTER: Duration = Duration::from_millis(50);
+
     /// Lets VoiceOver begin on a focused node first, as with dialogs, and
     /// lets an update that comes in parts arrive.
     const DELAY: Duration = Duration::from_millis(150);
@@ -522,6 +554,7 @@ impl Renames {
             *self = Self { program: key, ..Default::default() };
         }
         let texts = program.map(|p| texts_at_user(&p.tree)).unwrap_or_default();
+        self.follow_typing(program, &texts, now, since_key);
         if !self.known.keys().any(|id| texts.contains_key(id)) {
             // The user went elsewhere, so what was said before is over.
             self.said_at = None;
@@ -536,7 +569,11 @@ impl Renames {
         }
         let gap_ends = self.said_at.map(|at| {
             let key_since = since_key < now.saturating_duration_since(at);
-            at + if key_since { Self::GAP_AFTER_KEY } else { Self::GAP }
+            match key_since {
+                true if self.waits_for_pause => at,
+                true => at + Self::GAP_AFTER_KEY,
+                false => at + Self::GAP,
+            }
         });
         let due = (now + Self::DELAY).max(gap_ends.unwrap_or(now));
         // A key press can bring it forward, and then the later call does
@@ -546,6 +583,107 @@ impl Renames {
         }
         self.due = Some(due);
         Some(due - now)
+    }
+
+    /// Notices when the user types and another item becomes current. It's said
+    /// like the same item with a new name, once they pause. Programs can update
+    /// the items after the field, even after the next key, so what counts is
+    /// whether the last key changed the text or came right after one that did.
+    /// The arrow keys don't change it, or they fill in the item itself.
+    fn follow_typing(&mut self, program: Option<&Program>, texts: &BTreeMap<u32, Text>, now: Instant, since_key: Duration) {
+        self.suggests = false;
+        let field = program.and_then(|p| {
+            let node = p.tree.nodes.get(&p.tree.focus).filter(|n| is_editable(n))?;
+            p.tree.shown().contains(&node.id).then_some((&*p.tree, &**node))
+        });
+        let Some((tree, field)) = field else {
+            (self.item, self.waits_for_pause) = (None, false);
+            return;
+        };
+        let value = field.value.clone().unwrap_or_default();
+        let old = self.field.replace((field.id, value.clone())).filter(|(id, _)| *id == field.id);
+        let edited = old.is_some_and(|(_, old)| old != value);
+        if edited {
+            self.typed_at = Some(now);
+        }
+        let item = current_item(tree, field).map(|n| (n.id, n.role.clone(), name(tree, n)));
+        let old = std::mem::replace(&mut self.item, item);
+        let Some((id, role, name)) = &self.item else {
+            self.waits_for_pause = false;
+            return;
+        };
+        let is_new = !old.as_ref().is_some_and(|(old, was, _)| old == id && was == role);
+        let is_renamed = !is_new && old.as_ref().is_some_and(|(.., old)| old != name);
+        if is_new || is_renamed {
+            self.suggested_at = Some(now);
+        }
+        let is_typing = self.typed_at.is_some_and(|at| now.saturating_duration_since(at) <= since_key.max(Self::PAUSE));
+        let Some(text) = texts.get(id).filter(|text| is_typing && value != text.name && !text.name.is_empty()) else {
+            // Another key made it current, so it doesn't have to wait.
+            self.waits_for_pause &= !(is_new || is_renamed);
+            return;
+        };
+        if is_new {
+            let before = old.and_then(|(old, ..)| self.known.get(&old));
+            let is_same = before.is_some_and(|b| (&b.name, &b.value, &b.description) == (&text.name, &text.value, &text.description));
+            self.known.insert(*id, if is_same { text.clone() } else { Text::nothing(role) });
+        }
+        // It's said again if it was still being said when the user typed.
+        let is_cut_off = edited && self.suggestion.as_ref().is_some_and(|(said, until)| *said == text.name && until.is_none_or(|t| now < t));
+        if is_cut_off {
+            self.known.insert(*id, Text::nothing(role));
+        }
+        self.waits_for_pause |= is_new || is_renamed || is_cut_off;
+        self.suggests = is_new;
+    }
+
+    /// Whether the latest tree has another current item because of what the
+    /// user typed, which `say` takes care of.
+    pub fn suggests(&self) -> bool {
+        self.suggests
+    }
+
+    /// Something else says the field's current item now.
+    pub fn said_item(&mut self, program: Option<&Program>, now: Instant) {
+        let Some((id, ..)) = &self.item else { return };
+        let Some(text) = program.and_then(|p| texts_at_user(&p.tree).remove(id)) else { return };
+        self.known.insert(*id, text.clone());
+        self.starts_saying(&text, now);
+    }
+
+    fn starts_saying(&mut self, text: &Text, now: Instant) {
+        let parts = [Some(&text.name), text.value.as_ref(), text.help.as_ref()];
+        let length = parts.into_iter().flatten().map(|t| t.chars().count()).sum::<usize>();
+        self.suggestion = Some((text.name.clone(), Some(now + Self::TIME_PER_CHARACTER * length as u32)));
+    }
+
+    /// Whether to wait before calling `say` after all, because the user still
+    /// types, and for how long.
+    pub fn hold(&mut self, program: Option<&Program>, now: Instant, since_key: Duration) -> Option<Duration> {
+        let program = program.filter(|p| Some(p.key) == self.program)?;
+        self.due.filter(|due| *due <= now)?;
+        let id = self.item.as_ref()?.0;
+        let text = texts_at_user(&program.tree).remove(&id)?;
+        self.known.get(&id).filter(|old| old.role == text.role && old.name != text.name)?;
+        if !std::mem::take(&mut self.waits_for_pause) {
+            self.starts_saying(&text, now);
+            return None;
+        }
+        if let Some(left) = Self::PAUSE.checked_sub(since_key).filter(|left| !left.is_zero()) {
+            self.waits_for_pause = true;
+            self.due = Some(now + left);
+            return Some(left);
+        }
+        // A key that neither changed the text nor the item, such as Return,
+        // means that the user is done with it.
+        let before_key = |at: Option<Instant>| at.is_none_or(|at| now.saturating_duration_since(at) > since_key);
+        if before_key(self.typed_at) && before_key(self.suggested_at) {
+            self.suggestion = Some((text.name.clone(), None));
+            self.known.insert(id, text);
+        } else {
+            self.starts_saying(&text, now);
+        }
+        None
     }
 
     /// What to say, given what the tree says by now.
@@ -676,6 +814,18 @@ pub fn arrival(before: Option<&Tree>, after: &Tree) -> Option<Arrival> {
     let had_item = old_focus.is_some_and(|n| is_item(n) || before.is_some_and(|t| current_item(t, n).is_some()));
     let item = !had_item && current_item(after, focus).is_some();
     (dialog.is_some() || place.is_some() || item).then_some(Arrival { focus: focus.id, dialog, place, item })
+}
+
+impl Arrival {
+    /// Without the field's current item, if that's said some other way.
+    pub fn without_item(self) -> Option<Self> {
+        (self.dialog.is_some() || self.place.is_some()).then_some(Self { item: false, ..self })
+    }
+
+    /// Whether the field's current item is said too.
+    pub fn has_item(&self) -> bool {
+        self.item
+    }
 }
 
 /// What to say about where the focus moved to, if it's still there.
@@ -1123,6 +1273,162 @@ mod tests {
             r.update(Some(&rows("cedar", 1)), at(0), never);
             assert!(r.update(Some(&rows("dune", 2)), at(100), never).is_some(), "{role}");
             assert_eq!(r.say(Some(&rows("dune", 2)), at(250)).as_deref(), Some("dune, 2 of 2"), "{role}");
+        }
+    }
+
+    /// A user who types in a search field, on a clock of its own.
+    struct Search {
+        renames: Renames,
+        start: Instant,
+        /// In milliseconds since the start.
+        now: u64,
+        key: u64,
+        due: Option<u64>,
+        program: Option<Program>,
+    }
+
+    impl Search {
+        fn new() -> Self {
+            Self { renames: Renames::default(), start: Instant::now(), now: 100_000, key: 0, due: None, program: None }
+        }
+
+        fn at(&self, ms: u64) -> Instant {
+            self.start + Duration::from_millis(ms)
+        }
+
+        fn since_key(&self) -> Duration {
+            Duration::from_millis(self.now - self.key)
+        }
+
+        /// Presses a key, and shows what it did 20 ms later.
+        fn key(&mut self, value: &str, items: &[(u32, &str)], active: u32) {
+            self.key = self.now;
+            self.wait(20);
+            self.show(value, items, active, 2);
+        }
+
+        fn show(&mut self, value: &str, items: &[(u32, &str)], active: u32, focus: u32) {
+            let ids: Vec<_> = items.iter().map(|(id, _)| id.to_string()).collect();
+            let options: String = (items.iter().enumerate())
+                .map(|(i, (id, name))| format!(r#",{{"id":{id},"role":"option","label":"{name}","pos":{},"size":{}}}"#, i + 1, items.len()))
+                .collect();
+            let mut p = program(
+                &format!(
+                    r#"[{{"id":1,"role":"group","children":[2,3,90]}},{{"id":90,"role":"button","label":"Other"}},
+                    {{"id":2,"role":"searchbox","label":"Search","value":"{value}","controls":[3],"active":{active}}},
+                    {{"id":3,"role":"listbox","children":[{}]}}{options}]"#,
+                    ids.join(",")
+                ),
+                BOTH,
+            );
+            let mut tree = (*p.tree).clone();
+            tree.focus = focus;
+            p.tree = Arc::new(tree);
+            let wait = self.renames.update(Some(&p), self.at(self.now), self.since_key());
+            self.due = wait.map(|w| self.now + w.as_millis() as u64).or(self.due);
+            self.program = Some(p);
+        }
+
+        /// Lets time pass, and returns what was said and how many milliseconds
+        /// after the last key.
+        fn wait(&mut self, ms: u64) -> Vec<String> {
+            let end = self.now + ms;
+            let mut said = vec![];
+            while let Some(due) = self.due.filter(|due| *due <= end) {
+                self.now = due;
+                let held = self.renames.hold(self.program.as_ref(), self.at(due), self.since_key());
+                self.due = held.map(|w| due + w.as_millis() as u64);
+                if held.is_none() {
+                    said.extend(self.renames.say(self.program.as_ref(), self.at(due)).map(|t| format!("{t} @{}", due - self.key)));
+                }
+            }
+            self.now = end;
+            said
+        }
+    }
+
+    const ALL: &[(u32, &str)] = &[(10, "agents"), (11, "skills"), (12, "stats")];
+    const FEW: &[(u32, &str)] = &[(11, "skills"), (12, "stats")];
+    const NONE: [String; 0] = [];
+
+    #[test]
+    fn a_suggestion_is_said_after_typing() {
+        let mut s = Search::new();
+        s.key("", ALL, 10);
+        s.wait(5000);
+        // New ids, and an item that was in the list already.
+        s.key("s", &[(20, "skills"), (21, "stats")], 20);
+        assert!(s.renames.suggests());
+        assert_eq!(s.wait(5000), ["skills, 1 of 2 @250"]);
+        s.key("st", &[(21, "stats")], 21);
+        assert_eq!(s.wait(5000), ["stats, 1 of 1 @250"]);
+        // The same item stays, or gets another id.
+        s.key("sta", &[(21, "stats")], 21);
+        s.wait(5000);
+        s.key("stat", &[(22, "stats")], 22);
+        assert_eq!(s.wait(5000), NONE);
+        // The arrow keys announce it another way.
+        s.key("s", FEW, 11);
+        s.wait(5000);
+        s.key("s", FEW, 12);
+        assert!(!s.renames.suggests());
+        assert_eq!(s.wait(5000), NONE);
+        s.key("s", &[(11, "skills"), (12, "status")], 12);
+        assert_eq!(s.wait(5000), ["status @170"], "a name that's reused");
+        // The items can come after the field.
+        s.key("", ALL, 10);
+        s.wait(5000);
+        s.key("s", ALL, 10);
+        s.wait(300);
+        s.show("s", FEW, 11, 2);
+        assert!(s.renames.suggests());
+        assert_eq!(s.wait(5000), ["skills, 1 of 2 @470"]);
+    }
+
+    #[test]
+    fn a_suggestion_waits_until_the_typing_pauses() {
+        let mut s = Search::new();
+        // A burst that keeps the first suggestion, with new ids or the same.
+        for ids in [[20, 21, 22], [30, 30, 30]] {
+            s.key("", ALL, 10);
+            s.wait(5000);
+            for (id, value) in ids.into_iter().zip(["s", "sk", "ski"]) {
+                s.key(value, &[(id, "skills")], id);
+                assert_eq!(s.wait(120), NONE);
+            }
+            assert_eq!(s.wait(5000), ["skills, 1 of 1 @250"]);
+        }
+        // Another one with each letter, and a list that opens on the first.
+        s.key("", &[], 99);
+        s.wait(5000);
+        for (value, name) in [("s", "skills"), ("st", "stats"), ("sta", "status")] {
+            s.key(value, &[(40, name)], 40);
+            assert_eq!(s.wait(180), NONE);
+        }
+        assert_eq!(s.wait(5000), ["status, 1 of 1 @250"]);
+        // The next letter cuts it off, so it's said again.
+        s.key("", ALL, 10);
+        s.wait(5000);
+        s.key("s", FEW, 11);
+        assert_eq!(s.wait(300), ["skills, 1 of 2 @250"]);
+        s.key("sk", &[(11, "skills")], 11);
+        assert_eq!(s.wait(5000), ["skills, 1 of 1 @250"]);
+        // Return, a list that closes and another focus cancel it.
+        s.key("", ALL, 10);
+        s.wait(5000);
+        s.key("s", FEW, 11);
+        assert_eq!(s.wait(100), NONE);
+        s.key = s.now;
+        assert_eq!(s.wait(5000), NONE);
+        s.key("sk", &[(11, "skills")], 11);
+        assert_eq!(s.wait(5000), ["skills, 1 of 1 @250"], "typing on says it");
+        for (items, active, focus) in [(&[][..], 99, 2), (FEW, 11, 90)] {
+            s.key("", ALL, 10);
+            s.wait(5000);
+            s.key("s", FEW, 11);
+            assert_eq!(s.wait(100), NONE);
+            s.show("s", items, active, focus);
+            assert_eq!(s.wait(5000), NONE);
         }
     }
 

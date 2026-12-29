@@ -1559,19 +1559,30 @@ impl Workspace {
         let program = self.focused_program();
         if let Some(wait) = self.renames.update(program.as_ref(), Instant::now(), announce::since_key()) {
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(wait).await;
-                let _ = this.update(cx, |this, cx| {
-                    let program = this.focused_program();
-                    let Some(text) = this.renames.say(program.as_ref(), Instant::now()) else { return };
-                    this.program_announcement = (announce::next_live_value(&this.program_announcement.0, &text), false);
-                    cx.notify();
-                });
+                let mut wait = Some(wait);
+                while let Some(time) = wait {
+                    cx.background_executor().timer(time).await;
+                    let held = this.update(cx, |this, cx| {
+                        let (program, now) = (this.focused_program(), Instant::now());
+                        let held = this.renames.hold(program.as_ref(), now, announce::since_key());
+                        if held.is_none()
+                            && let Some(text) = this.renames.say(program.as_ref(), now)
+                        {
+                            this.program_announcement = (announce::next_live_value(&this.program_announcement.0, &text), false);
+                            cx.notify();
+                        }
+                        held
+                    });
+                    wait = held.ok().flatten();
+                }
             })
             .detach();
         }
         let tree = program.map(|p| p.tree);
         let moved = self.program_tree.as_deref().zip(tree.as_deref()).and_then(|(old, new)| semantic::moved_to(old, new));
+        let moved = moved.filter(|_| !self.renames.suggests());
         let arrival = tree.as_deref().and_then(|new| semantic::arrival(self.program_tree.as_deref(), new));
+        let arrival = arrival.and_then(|a| if self.renames.suggests() { a.without_item() } else { Some(a) });
         self.program_tree = tree;
         if let Some(arrival) = arrival {
             // VoiceOver cuts off an announcement when it starts on the node
@@ -1581,6 +1592,9 @@ impl Workspace {
                 cx.background_executor().timer(Duration::from_millis(150)).await;
                 let _ = this.update(cx, |this, cx| {
                     let Some(text) = this.program_tree.as_deref().and_then(|t| semantic::introduce(t, arrival)) else { return };
+                    if arrival.has_item() {
+                        this.renames.said_item(this.focused_program().as_ref(), Instant::now());
+                    }
                     this.program_announcement = (announce::next_live_value(&this.program_announcement.0, &text), false);
                     cx.notify();
                 });
